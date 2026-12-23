@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # replies contain the rupee sign
 if len(sys.argv) > 1:  # load provider keys only; nothing is printed
     for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore").splitlines():
         name, sep, value = line.partition("=")
