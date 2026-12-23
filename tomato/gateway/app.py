@@ -10,6 +10,7 @@ import uuid
 from contextlib import asynccontextmanager
 
 import httpx
+import asyncpg
 import redis.asyncio as redis_async
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -102,6 +103,7 @@ class Context:
         self.provider_s = 0.0
         self.team = self.key = self.model = None
         self.messages, self.attempts = [], []
+        self.cached_from = None
         self.cache_state = "bypass"
         self.fallback = False
         self.prompt_name = self.prompt_version = None
@@ -133,6 +135,8 @@ class Context:
                "x-tomato-fallback": str(self.fallback).lower(), "x-tomato-overhead-ms": f"{self.overhead_ms():.1f}"}
         if self.model:
             out["x-tomato-provider"], out["x-tomato-model"] = self.model.provider, self.model.name
+        elif self.cached_from:
+            out["x-tomato-provider"], out["x-tomato-model"] = self.cached_from.provider, self.cached_from.name
         return out
 
     def finish(self, status=200, error_type=None):
@@ -156,7 +160,7 @@ class Context:
             "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
             "cost_inr": self.cost / 1_000_000, "latency_ms": round(self.elapsed_ms(), 1),
             "ttft_ms": self.ttft_ms, "overhead_ms": round(self.overhead_ms(), 1),
-            "cache_hit": self.cache_state == "hit", "fallback": self.fallback, "attempts": self.attempts,
+            "cache_hit": self.cache_state == "hit", "cache": self.cache_state, "fallback": self.fallback, "attempts": self.attempts,
             "status": status, "error_type": error_type, "stream": self.stream, "variant": self.variant,
             "input_preview": preview[:500], "output_preview": output[:500], "created_at": time.time()})
 
@@ -278,16 +282,20 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
             if remaining <= 0:
                 return None
             reservation = f"{ctx.id}:{len(ctx.attempts)}"
-            out_tokens = max_tokens * (body.get("n") or 1)
-            short = await s.limits.reserve(ctx.team, reservation, model.cost_micro_inr(estimate, out_tokens),
-                                           estimate + out_tokens)
+            explicit = body.get("max_tokens") or body.get("max_completion_tokens")
+            for cap in [max_tokens] if explicit else [max_tokens, *(c for c in (256, 128) if c < max_tokens)]:
+                out_tokens = cap * (body.get("n") or 1)
+                short = await s.limits.reserve(ctx.team, reservation, model.cost_micro_inr(estimate, out_tokens),
+                                               estimate + out_tokens)
+                if not short:
+                    break
             if short:
                 await s.limits.breaker_release_probe(model.provider)
                 raise GatewayError(429, "budget_exceeded", f"Team budget exceeded ({short} budget)")
             call = upstream.open_stream if stream else upstream.complete
             began, attempted = time.perf_counter(), True
             try:
-                payload = upstream.shape_body(model, body, stream, max_tokens)
+                payload = upstream.shape_body(model, body, stream, cap)
                 limit = min(config.UPSTREAM_TIMEOUT_S, remaining)
                 try:  # httpx timeouts are per read; this caps the whole attempt
                     result = await ctx.timed(asyncio.wait_for(
@@ -428,6 +436,11 @@ async def chat(request: Request):
         exc.headers = {**ctx.headers(), **exc.headers}
         ctx.finish(exc.status, exc.type)
         raise
+    except redis_async.RedisError as exc:  # fail closed: without Redis neither limits nor budgets can be enforced
+        log.error("request %s: redis unavailable (%s)", ctx.id, type(exc).__name__)
+        ctx.finish(503, "service_unavailable")
+        raise GatewayError(503, "service_unavailable", "Rate limit and budget store is unavailable",
+                           headers={"x-request-id": ctx.id, "Retry-After": "5"})
     except Exception:
         log.exception("request %s failed", ctx.id)
         ctx.finish(500, "internal_error")
@@ -509,7 +522,11 @@ async def handle(ctx, request):
             scope_key = cache.scope(ctx.team["id"], [ctx.prompt_name, ctx.prompt_version], policy, ctx.route, body, messages, ctx.team["allowed_models"])
             s.metrics["cache_lookups"] += 1
             hit = await cache.lookup(s.pool, ctx.team["id"], scope_key, query, embedding, ctx.team["cache_threshold"])
+            source = hit and config.MODELS.get(hit["model"])
+            if source and source.provider in chaos:  # asked to fail that provider: do not answer with its cached reply
+                hit = None
             if hit:
+                ctx.cached_from = source
                 s.metrics["cache_hits"] += 1
                 ctx.cache_state = "hit"
                 data = completion(ctx, hit["model"], hit["choices"], usage_dict(0, 0))
@@ -708,8 +725,11 @@ async def models():
 
 @app.get("/healthz")
 async def healthz():
-    await app.state.redis.ping()
-    await app.state.pool.fetchval("SELECT 1")
+    try:
+        await app.state.redis.ping()
+        await app.state.pool.fetchval("SELECT 1")
+    except Exception:
+        return JSONResponse({"ok": False}, status_code=503)
     states = {p: await app.state.limits.breaker_state(p) for p in app.state.providers}
     return {"ok": True, "breakers": states}
 
@@ -741,11 +761,14 @@ if config.ENABLE_EVAL_HOOKS:
             budget = None if body.get("budget_inr") is None else float(body["budget_inr"])
             topics = body.get("blocked_topics") or []
             if (not isinstance(topics, list) or not all(isinstance(t, str) for t in topics)
-                    or (rpm is not None and rpm < 0) or (budget is not None and not 0 <= budget < 1e9)):
+                    or (rpm is not None and not 0 <= rpm < 1e9) or (budget is not None and not 0 <= budget < 1e9)):
                 raise ValueError
         except (ValueError, TypeError, AttributeError):
             raise GatewayError(400, "invalid_request_error", "expected {rpm?, budget_inr?, blocked_topics?}")
-        team, _ = await db.create_team(app.state.pool, "eval-" + uuid.uuid4().hex[:8],
-                                       budget_inr=budget, blocked_topics=topics)
-        _, key = await db.create_key(app.state.pool, team["id"], rpm)
+        try:
+            team, _ = await db.create_team(app.state.pool, "eval-" + uuid.uuid4().hex[:8],
+                                           budget_inr=budget, blocked_topics=topics)
+            _, key = await db.create_key(app.state.pool, team["id"], rpm)
+        except asyncpg.DataError:  # e.g. a NUL character in a topic
+            raise GatewayError(400, "invalid_request_error", "a value is out of range or not valid text")
         return {"api_key": key}

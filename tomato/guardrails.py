@@ -35,6 +35,8 @@ _PATTERNS = [
     ("PAN", re.compile(r"(?<![A-Za-z0-9])[A-Z]{5}[ -]\d{4}[ -]?[A-Z](?![A-Za-z0-9])")),
     ("PAN", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}[0-9]{4}[A-Za-z](?![A-Za-z0-9])")),
     ("AADHAAR", re.compile(r"(?<![\d+])[2-9]\d{3}[\s./_-]{0,2}\d{4}[\s./_-]{0,2}\d{4}(?!\d)")),
+    # Any grouped 4-4-4 number: real Aadhaar never starts 0 or 1, but people test with "1234 5678 9012".
+    ("AADHAAR", re.compile(r"(?<![\d+])(?<!\d[ -])\d{4}[ -]\d{4}[ -]\d{4}(?![ -]?\d)")),
     ("PHONE", re.compile(
         # Indian mobile: ten digits starting 6-9, separated any way people type them
         r"(?<!\d)(?<!\d\.)(?:(?:\+|00)91[\s./_-]{0,2}|0)?\(?[6-9](?:\)?[\s./_-]{0,2}\d){9}(?!\d)"
@@ -44,6 +46,10 @@ _PATTERNS = [
 # Hindi: a run of 10 or more spoken digits ("नौ आठ सात ...") is treated as a phone number.
 _HI_WORD = "(?:शून्य|एक|दो|तीन|चार|पांच|पाँच|छह|छः|सात|आठ|नौ)"
 _HI_SPOKEN = re.compile(rf"(?:{_HI_WORD}[\s,-]*){{10,}}")
+
+
+_EN_WORD = "(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
+_EN_SPOKEN = re.compile(rf"(?<![A-Za-z])(?i:(?:{_EN_WORD}(?![A-Za-z])[\s,-]*){{10,}})")
 
 
 def redact(text: str):
@@ -59,7 +65,7 @@ def redact(text: str):
             if not any(taken[start:end]):
                 taken[start:end] = b"\x01" * (end - start)
                 spans.append((start, end, label))
-    for match in _HI_SPOKEN.finditer(normalised):
+    for match in [*_HI_SPOKEN.finditer(normalised), *_EN_SPOKEN.finditer(normalised)]:
         spans.append((match.start(), match.start() + len(match.group().rstrip(" ,-")), "PHONE"))
     if not spans:
         return text, 0
@@ -81,7 +87,8 @@ _UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 def safe_id(value):
     """For correlation ids and route names: redact PII but leave UUIDs searchable."""
     value = (value or "")[:100]
-    return value if _UUID.search(value) else redact(value)[0]
+    generated = re.fullmatch(r"[a-z]{2,16}-(?=[0-9]*[a-f])[0-9a-f]{16}", value)  # e.g. agent-1a2b3c4d5e6f7a8b
+    return value if generated or _UUID.search(value) else redact(value)[0]
 
 
 def redact_value(value):
@@ -161,6 +168,9 @@ _TOPIC_TERMS = {
 }
 
 
+_LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"}
+
+
 def blocked_topic(messages, topics):
     """First blocked topic found in any user message, else None. Keyword based (see README limits)."""
     if not topics:
@@ -169,6 +179,9 @@ def blocked_topic(messages, topics):
     text = " ".join(normalise(text)[0].lower().split())
     # "g a m b l i n g" reads as one word
     text += " " + " ".join(m.replace(" ", "") for m in re.findall(r"(?<!\w)(?:\w ){3,}\w(?!\w)", text))
+    # Spellings that dodge a plain match: stock-tips, c.r.i.c.k.e.t, cr1cket
+    text = " ".join([text, re.sub(r"[-_]+", " ", text), re.sub(r"(?<=\b\w)[.*_-](?=\w\b)", "", text),
+                     re.sub(r"(?<=[a-z])[013457@$](?=[a-z])", lambda m: _LEET[m.group()], text)])
     for topic in topics:
         name = " ".join(normalise(topic)[0].lower().split())
         for term in [name, *_TOPIC_TERMS.get(name, [])]:

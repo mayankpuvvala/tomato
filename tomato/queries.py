@@ -21,8 +21,8 @@ async def stats(pool, hours=24, team_id=None):
         f"SELECT COUNT(*) n, COUNT(*) FILTER (WHERE status >= 500) errors, "
         f"percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) p50, "
         f"percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) p95, "
-        f"AVG(CASE WHEN data->>'status'='200' AND cache_hit THEN 1.0 ELSE 0 END) "
-        f"FILTER (WHERE cache_hit OR data->'attempts' <> '[]'::jsonb) hit_rate, "
+        f"AVG(CASE WHEN cache_hit THEN 1.0 ELSE 0 END) "  # hits / lookups, as in /metrics
+        f"FILTER (WHERE data->>'cache' IN ('hit','miss')) hit_rate, "
         f"COUNT(*) FILTER (WHERE fallback) fallbacks FROM traces WHERE {where}", hours, team_id)
     spend = await pool.fetch(
         "SELECT t.id team_id, t.name team, SUM(l.cost_micro_inr)/1000000.0 cost_inr FROM usage_ledger l "

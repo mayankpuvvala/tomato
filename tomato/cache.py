@@ -31,6 +31,7 @@ def content_words(text):
     return out
 
 
+_KEEP_S = {"news", "means", "goods", "glasses", "arms", "customs", "physics", "analysis", "series"}  # not plurals
 _LEADING = re.compile(
     r"^(?:(?:please|kindly|hi|hello|hey|can you|could you|would you)\s+)*"
     r"(?:(?:what is|what are|whats|explain(?: to me)?|describe|tell me about|tell me|give me (?:details|information) (?:about|on))\s+)?")
@@ -47,10 +48,10 @@ def canonical(text):
     text = _LEADING.sub("", text)
     text = re.sub(r"^how (?:(?:does|do) )?(.+) works?$", r"\1", text)
     text = re.sub(r"\s+please$", "", text)
-    words = [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w
+    words = [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") and w not in _KEEP_S else w
              for w in text.split() if w not in ("a", "an", "the")]
-    # "refund policy at tomato" == "tomato's refund policy"
-    if len(words) > 2 and words[-2] in ("at", "of"):
+    # "refund policy at tomato" == "tomato's refund policy". Not "of": "glass of wine" is not "wine glass".
+    if len(words) > 2 and words[-2] == "at":
         words = [words[-1], *words[:-2]]
     return words
 

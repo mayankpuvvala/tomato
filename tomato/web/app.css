@@ -58,6 +58,7 @@ main { padding: 24px 28px 48px; max-width: 1320px; display: flex; flex-direction
 .empty { color: var(--muted-foreground); text-align: center; padding: 28px 8px; }
 
 /* bar list */
+.card:has(.barrow) { max-height: 360px; overflow: auto; }
 .barrow { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
 .bartrack { position: relative; flex: 1; height: 32px; min-width: 0; }
 .barfill { position: absolute; inset: 0 auto 0 0; background: var(--bar); border-radius: 6px; }

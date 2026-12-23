@@ -5,6 +5,7 @@ from pathlib import Path
 
 from typing import Literal
 
+import asyncpg
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -27,6 +28,11 @@ async def lifespan(app):
 
 app = FastAPI(title="Tomato AI Control Plane", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(BodyLimit)
+
+
+@app.exception_handler(asyncpg.DataError)  # out-of-range numbers, NUL characters: the caller's mistake, not a 500
+async def bad_value(request, exc):
+    return JSONResponse({"detail": "a value is out of range or not valid text"}, status_code=422)
 
 
 def _token(request):
