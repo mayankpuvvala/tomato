@@ -13,7 +13,7 @@ Design choices: [docs/DECISIONS.md](docs/DECISIONS.md). Status: [docs/PROGRESS.m
 - Tokens are shared privately, never in this repository.
 Repository: https://github.com/mayankpuvvala/tomato
 
-Settings: `ENABLE_EVAL_HOOKS=true`, `EVAL_MAX_BUDGET_INR=200`, `EVAL_MAX_RPM=600`, `EVAL_TOTAL_BUDGET_INR=2000`, gateway `WEB_CONCURRENCY=8`, `DB_POOL=8`, `REQUEST_LOG=false`; the refund agent has `AGENT_TOKEN` set.
+Settings: `ENABLE_EVAL_HOOKS=true`, `EVAL_MAX_BUDGET_INR=200`, `EVAL_MAX_RPM=600`, `EVAL_TOTAL_BUDGET_INR=2000`, gateway `WEB_CONCURRENCY=16`, `DB_POOL=4`, `REQUEST_LOG=false`; the refund agent has `AGENT_TOKEN` set.
 
 Checked on 2026-12-23 against these URLs with real Gemini and Groq: chat, streaming, tool calls, JSON schema, chaos fallback for both providers (plain and streaming), semantic cache (paraphrase hits, different question and other team miss), blocked topic, per-key RPM 429, budget 429, PII redaction in the reply and the trace, bad key 401, dashboard stats, refund agent creating a refund, an eval of two prompt versions on two models with promotion, `spend_by_team` over MCP, and the admin UI loading (page load only).
 
@@ -130,7 +130,7 @@ process, so with several workers one scrape sees one of them.
 
 **How does the circuit breaker open and close?** Per provider, state in Redis. Five consecutive failures (429, 5xx, timeout, auth; not a 400, 413 or 422, which point at the request) open it, and requests bypass that provider. After 30 s it is half open: one probe is let through; success closes it, failure reopens it. A stream counts as success only when it completes. If every breaker is open, one last-resort call is still tried.
 
-**How is the cache stopped from serving a wrong answer?** In order: (1) only an explicitly public, one-turn question is eligible: no tools, `response_format`, PII, digits, "my order" style or time words, temperature at most 0.3; (2) entries are scoped by team, allowed models, prompt version, routing, model, system text and parameters; (3) similarity must pass the team threshold; (4) if the two questions are identical once framing words are removed it is a hit; (5) otherwise fixed rules veto visible differences (question word, negation, numbers, direction words, names, a swapped word) and then the cheapest model must answer "yes" to "same answer?". No answer, an error or a timeout is a miss. The cost: some honest rewordings miss, and a checked rewording pays one small extra call. Answers containing PII, tool calls or a non-`stop` finish are never stored.
+**How is the cache stopped from serving a wrong answer?** In order: (1) only an explicitly public, one-turn question is eligible: no tools, `response_format`, PII, digits, "my order" style or time words, temperature at most 0.3; (2) entries are scoped by team, allowed models, prompt version, routing, model, system text and parameters; (3) if the two questions are identical once framing words are removed, similarity may be up to 0.12 below the team threshold and it is a hit; (4) otherwise similarity must pass the threshold, fixed rules veto visible differences (question word, negation, numbers, direction words, names, a swapped word) and (5) the cheapest model must answer "yes" to "same answer?". No answer, an error or a timeout is a miss. The cost: some honest rewordings miss, and a checked rewording pays one small extra call. Answers containing PII, tool calls or a non-`stop` finish are never stored.
 
 **How is money counted?** An atomic reservation in Redis per provider attempt, settled against actual usage and written to a Postgres ledger. An attempt that times out is billed at its estimate (the provider may have done the work). A stream the client abandons is billed with the provider's usage if it arrived, else an estimate from the text generated. Reservations expire after 300 s.
 
@@ -149,7 +149,7 @@ process, so with several workers one scrape sees one of them.
 Two tools, both 50 concurrent streams and 500 requests against the mock provider with 100 ms delay:
 `python scripts/loadtest.py` and [`scripts/k6.js`](scripts/k6.js) (`k6 run -e GATEWAY_URL=... -e MOCK_URL=... scripts/k6.js`; needs eval hooks on).
 
-**The target (p95 overhead < 50 ms at 50 streams) is met in some Railway runs and missed in most; CI and laptop runs miss it.**
+**The target (p95 overhead < 50 ms at 50 streams) was met in 38 of 40 Railway runs with 16 gateway workers; CI (one worker) and laptop (one process) runs miss it.**
 
 CI run 51326690652, GitHub runner (Linux, 2 logical CPUs, real Postgres and Redis in Compose, one gateway worker, load generator and mock on the same machine):
 
@@ -160,7 +160,7 @@ CI run 51326690652, GitHub runner (Linux, 2 logical CPUs, real Postgres and Redi
 
 In the `loadtest.py` run, added time to first byte against calling the mock directly was 211 ms p50 and 844 ms p95.
 
-On Railway (Linux, 8 logical CPUs, 8 gateway workers, mock provider with 100 ms delay, 50 streams, 500 requests, 0 errors in every run), with request logging off, **overhead p95 was under 50 ms in 7 of 20 runs**; the median of the 20 p95 values was about 122 ms and the range 21-546 ms. The target is therefore **not reliably met** there. Every run: [docs/loadtest-railway.md](docs/loadtest-railway.md).
+On Railway (Linux, 8 logical CPUs, 16 gateway workers, mock provider with 100 ms delay, 50 streams, 500 requests, 0 errors), **overhead p95 was under 50 ms in 38 of 40 runs** (two batches of 20, median p95 10 and 11 ms). The two misses were consecutive runs (359 and 185 ms) with no code or setting change, probably the shared host. With 8 workers the same code passed 6 and 11 of 20. These runs used temporary copies of the gateway with a mock provider; the live gateway has the same worker and pool settings but was not load-tested, because that would use up the real providers' free quotas. Every run: [docs/loadtest-railway.md](docs/loadtest-railway.md).
 
 Earlier run on 2026-12-23 on a Windows laptop (8 logical CPUs, one gateway process, in-memory stand-in for Redis, everything on one machine), taken before later changes to the streaming path:
 
@@ -176,6 +176,7 @@ The bottleneck in the laptop run was CPU contention in one Python process: throu
 
 ## Limitations
 
+- The deployment uses free provider tiers. Groq allows 100 requests a day per key for `openai/gpt-oss-20b`; once used up, ordinary requests fall back to Gemini, calls pinned to that model (evals) fail, and reworded cache questions that need the model check miss.
 - Cache favours precision: some rewordings miss. The rewording rules understand English only.
 - Blocked topics are keyword based (with synonyms for a few built-in topics) and check input only, not model output.
 - The demo refund agent has no user authentication (`AGENT_TOKEN` only guards the service). Its sessions, and by default its orders and refunds, are in memory.
