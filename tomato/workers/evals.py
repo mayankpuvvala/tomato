@@ -8,7 +8,7 @@ import time
 import httpx
 import redis.asyncio as redis_async
 
-from .. import cache, config, db, guardrails, tracing
+from .. import cache, config, db, guardrails, heartbeat, tracing
 from .trace import ensure_group
 
 log = logging.getLogger("tomato.evals")
@@ -158,13 +158,24 @@ async def eval_loop(pool, client):
             await asyncio.sleep(2)
 
 
+async def pulse(pool, redis):
+    """Separate from the loops: one eval run can take many minutes and the worker is still healthy."""
+    while True:
+        try:
+            await asyncio.wait_for(asyncio.gather(pool.fetchval("SELECT 1"), redis.ping()), 5)
+            heartbeat.beat("evals")
+        except Exception as exc:
+            log.warning("eval worker unhealthy: %s", type(exc).__name__)
+        await asyncio.sleep(5)
+
+
 async def main():
     if not config.INTERNAL_API_KEY:
         raise SystemExit("INTERNAL_API_KEY must be set")
     pool = await db.connect(size=5)
     redis = redis_async.from_url(config.TRACE_REDIS_URL, decode_responses=True)
     async with httpx.AsyncClient() as client:
-        await asyncio.gather(eval_loop(pool, client), shadow_loop(pool, client, redis))
+        await asyncio.gather(eval_loop(pool, client), shadow_loop(pool, client, redis), pulse(pool, redis))
 
 
 if __name__ == "__main__":

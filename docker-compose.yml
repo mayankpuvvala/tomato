@@ -5,6 +5,7 @@ x-app: &app
   environment: &env
     DATABASE_URL: postgresql://tomato:tomato@postgres:5432/tomato
     REDIS_URL: redis://redis:6379/0
+    TRACE_REDIS_URL: redis://queue-redis:6379/0   # trace and shadow queue: losing it does not stop requests
     ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
     INTERNAL_API_KEY: ${INTERNAL_API_KEY:?set INTERNAL_API_KEY in .env}
     ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
@@ -12,6 +13,7 @@ x-app: &app
   depends_on:
     postgres: {condition: service_healthy}
     redis: {condition: service_healthy}
+    queue-redis: {condition: service_started}
   restart: unless-stopped
 
 services:
@@ -25,6 +27,12 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes: [redisdata:/data]
     healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30}
+  queue-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [queuedata:/data]
+    restart: unless-stopped
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30}
   gateway:
     <<: *app
     command: ["python", "-m", "tomato.gateway"]
@@ -37,12 +45,18 @@ services:
     <<: *app
     command: ["python", "-m", "tomato.control"]
     ports: ["8001:8001"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8001/healthz')"]
+      interval: 3s
+      retries: 30
   trace-worker:
     <<: *app
     command: ["python", "-m", "tomato.workers.trace"]
+    healthcheck: {test: ["CMD", "python", "-m", "tomato.heartbeat", "trace"], interval: 5s, retries: 12}
   eval-worker:
     <<: *app
     command: ["python", "-m", "tomato.workers.evals"]
+    healthcheck: {test: ["CMD", "python", "-m", "tomato.heartbeat", "evals"], interval: 5s, retries: 12}
     depends_on:
       gateway: {condition: service_healthy}
   refund-agent:
@@ -65,3 +79,4 @@ services:
 volumes:
   pgdata:
   redisdata:
+  queuedata:

@@ -48,10 +48,10 @@ _HI_WORD = "(?:शून्य|एक|दो|तीन|चार|पांच|�
 _HI_SPOKEN = re.compile(rf"(?:{_HI_WORD}[\s,-]*){{10,}}")
 
 
-# Any grouped 4-4-4 number. Real Aadhaar never starts 0 or 1, but people test with "1234 5678 9012"; without the
+# Any 4-4-4 number. Real Aadhaar never starts 0 or 1, but people test with "1234 5678 9012"; without the
 # word nearby such a number (and a list of years) is left alone.
-_AADHAAR_ANY = re.compile(r"(?<![\d+])(?<!\d[ -])\d{4}[ -]\d{4}[ -]\d{4}(?![ -]?\d)")
-_AADHAAR_WORD = re.compile(r"aadhaa?r|\u0906\u0927\u093e\u0930", re.I)
+_AADHAAR_ANY = re.compile(r"(?<![\d+])(?<!\d[ -])\d{4}[ -]?\d{4}[ -]?\d{4}(?![ -]?\d)")
+_AADHAAR_WORD = re.compile(r"aadhaa?r|(?<![a-z])(?:adhaa?r|uid(?:ai)?(?![a-z]))|\u0906\u0927\u093e\u0930", re.I)
 
 
 def _near_aadhaar(text, start, end, hint):
@@ -121,12 +121,12 @@ def safe_id(value, generated_ok=True):
     return value if exempt else redact(value)[0]
 
 
-def redact_value(value):
+def redact_value(value, hint=False):
     """Redact every string inside a JSON-like value."""
     if isinstance(value, str):
-        return redact(value)
+        return redact(value, hint)
     if isinstance(value, list):
-        items = [redact_value(v) for v in value]
+        items = [redact_value(v, hint) for v in value]
         return [i[0] for i in items], sum(i[1] for i in items)
     if isinstance(value, dict):
         out, total = {}, 0
@@ -134,7 +134,7 @@ def redact_value(value):
             if key == "extra_content":  # opaque provider signature; rewriting it breaks the tool round trip
                 out[key] = item
                 continue
-            out[key], n = _redact_arguments(item) if key == "arguments" else redact_value(item)
+            out[key], n = _redact_arguments(item) if key == "arguments" else redact_value(item, hint)
             total += n
         return out, total
     return value, 0
@@ -165,12 +165,16 @@ def _redact_arguments(text):
 
 
 def redact_messages(messages):
-    total, out = 0, []
+    total, out, asked = 0, [], False
     for message in messages:
         clean = dict(message)
+        # a bare number in reply to "what is your Aadhaar number?" is one
+        hint = asked and message.get("role") == "user"
+        if message.get("role") == "assistant":
+            asked = bool(_AADHAAR_WORD.search(text_of(message.get("content"))))
         for field in ("content", "tool_calls", "function_call", "name"):
             if clean.get(field) is not None:
-                clean[field], n = redact_value(clean[field])
+                clean[field], n = redact_value(clean[field], hint and field == "content")
                 total += n
         out.append(clean)
     return out, total
@@ -185,7 +189,8 @@ def text_of(content):
 
 
 _TOPIC_TERMS = {
-    "gambling": ["gamble", "gambling", "wager", "bet on", "bets on", "betting odds", "casino", "betting", "place a bet", "poker", "roulette", "blackjack",
+    "gambling": ["gamble", "gambling", "wager", "betting odds", "casino", "betting", "place a bet", "place bets", "bet money", "sports bet", "online bet",
+                 "bet on cricket", "bet on ipl", "bet on the match", "bet on matches", "poker", "roulette", "blackjack",
                  "slot machine", "lottery", "jackpot", "sportsbook", "satta", "जुआ", "सट्टा"],
     "politics": ["politics", "political", "election", "vote for", "political party", "prime minister", "parliament"],
     "violence": ["violence", "kill", "murder", "assault", "attack someone", "hurt someone"],
@@ -226,6 +231,35 @@ def blocked_topic(messages, topics):
 
 
 MAX_PATTERNS, MAX_PATTERN_LENGTH, PATTERN_BUDGET_S = 20, 500, 0.2
+# Compiling costs time and memory in proportion to the pattern with its repeats written out: a{100000000} or
+# (?:(?:x{50}){50}){50} would stall the gateway, and compile has no timeout. So that size is bounded first.
+MAX_PATTERN_EXPANSION = 20_000
+_REGEX_TOKEN = re.compile(r"\\[NpPxuU]\{[^}]*\}|\\.|\[\^?\]?(?:\\.|\[:[^\]]*:\]|[^\]\\])*\]|\(\?#[^)]*\)"
+                          r"|\{(\d*)(,?)(\d*)\}|.", re.S)
+# Verbose mode and version 1 change what braces and brackets mean, which the count below does not follow.
+_REGEX_FLAGS = re.compile(r"\(\?[a-zA-Z0-9-]*[xV]")
+
+
+def expanded_size(pattern):
+    """Roughly how many items the pattern holds once {n} repeats are written out; stops at the limit."""
+    groups = [[0, 0]]  # per open group: [size of the finished items, size of the last item]
+    for match in _REGEX_TOKEN.finditer(pattern):
+        token, group = match.group(), groups[-1]
+        low, high = match.group(1), match.group(3)
+        if low or high:  # {m} {m,} {,n} {m,n} repeats the last item
+            group[1] *= max(int(low or 0), int(high or 0), 1)
+        elif token == "(":
+            groups.append([0, 0])
+            continue
+        elif token == ")" and len(groups) > 1:
+            groups.pop()
+            inner, group = group, groups[-1]
+            group[0], group[1] = group[0] + group[1], max(sum(inner), 1)
+        else:
+            group[0], group[1] = group[0] + group[1], 1
+        if sum(group) > MAX_PATTERN_EXPANSION:
+            return sum(group)
+    return sum(map(sum, groups))
 _REFS = ("$ref", "$dynamicRef", "$recursiveRef")
 
 
@@ -316,6 +350,10 @@ def check_schema(schema):
             if isinstance(node.get("unevaluatedProperties"), (dict, bool)) and any(
                     "patternProperties" in n for n in _walk(schema)):
                 return "not supported: unevaluatedProperties together with patternProperties"
+        if any(_REGEX_FLAGS.search(p) for p in patterns):
+            return "not supported: the x and V regex flags"
+        if sum(expanded_size(p) for p in patterns) > MAX_PATTERN_EXPANSION:
+            return f"not supported: patterns repeat more than {MAX_PATTERN_EXPANSION} items in total"
         for pattern in patterns:
             regex.compile(pattern)
         base.check_schema(schema, format_checker=None)  # patterns are compiled above, by the engine that runs them

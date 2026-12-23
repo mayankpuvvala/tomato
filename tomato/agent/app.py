@@ -8,6 +8,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from openai import APIError, AsyncOpenAI
 from pydantic import BaseModel, Field
 
+from .. import errors
 from ..bodylimit import BodyLimit
 from . import orders
 
@@ -18,6 +19,7 @@ If the order is missing or not eligible, say why, briefly."""
 
 app = FastAPI(title="Tomato refund agent", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(BodyLimit, limit=20_000)
+errors.install(app)
 db = orders.connect()
 sessions = {}
 MAX_SESSIONS, MAX_TURNS = 1000, 20

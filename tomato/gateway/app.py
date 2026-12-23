@@ -1,6 +1,7 @@
 """Gateway data plane. Hot path: auth -> rate limit -> prompt -> blocked topics -> redact -> budget -> cache ->
 route -> provider -> settle -> respond. Traces and shadow jobs leave through a non-blocking queue."""
 import asyncio
+import contextlib
 import json
 import logging
 import random
@@ -16,7 +17,7 @@ import redis.asyncio as redis_async
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-from .. import cache, config, db, guardrails, prompts, routing, tracing, upstream
+from .. import cache, config, db, errors, guardrails, prompts, routing, tracing, upstream
 from ..bodylimit import BodyLimit
 from ..limits import Limits
 
@@ -71,7 +72,7 @@ async def lifespan(app):
     s.publisher = tracing.Publisher(s.trace_redis)
     s.publisher.start()
     s.auth_cache = {}
-    s.metrics = {"requests": 0, "errors": 0, "cache_hits": 0, "cache_lookups": 0, "fallbacks": 0}
+    s.metrics = {"requests": 0, "errors": 0, "cache_hits": 0, "cache_lookups": 0, "fallbacks": 0, "too_large": 0}
     yield
     await s.publisher.stop()
     await s.client.aclose()
@@ -82,7 +83,23 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-app.add_middleware(BodyLimit, limit=MAX_BODY_BYTES)
+
+
+async def body_too_large(scope):
+    """Oversized requests are refused before the app sees them; count them and trace the chat ones."""
+    s, request = app.state, Request(scope)
+    s.metrics["too_large"] += 1
+    if request.url.path != "/v1/chat/completions":
+        return {}
+    ctx = Context(s, request)
+    with contextlib.suppress(Exception):  # name the team when the key is good; the answer is 413 either way
+        ctx.key, ctx.team = await authenticate(s, request)
+    ctx.finish(413, "invalid_request_error")
+    return {"x-request-id": ctx.id}
+
+
+app.add_middleware(BodyLimit, limit=MAX_BODY_BYTES, on_reject=body_too_large)
+errors.install(app)
 
 
 @app.exception_handler(GatewayError)
@@ -273,7 +290,8 @@ def check_body(body):
                                    ("n", 1, 8, int), ("temperature", 0, 2, (int, float)), ("top_p", 0, 1, (int, float))):
         need(body.get(field) is None or number(body[field], low, high, kind), field)
     for field in ("functions", "function_call", "logprobs", "top_logprobs", "logit_bias"):
-        if body.get(field) not in (None, False):
+        # empty values ask for nothing, and some clients always send them
+        if body.get(field) not in (None, False, {}, []) and (field, body.get(field)) != ("function_call", "none"):
             hint = " Use 'tools' and 'tool_choice'." if field.startswith("function") else ""
             raise GatewayError(400, "invalid_request_error", f"'{field}' is not supported.{hint}",
                                code="unsupported_parameter")
@@ -610,6 +628,10 @@ async def handle(ctx, request):
         if ctx.variant == "b":
             candidates.sort(key=lambda m: m.name != ab.get("model"))
     if request.headers.get("x-tomato-no-fallback", "").lower() == "true":
+        # a pinned call (evals, shadow) must never be answered by another model under the requested name
+        if requested in config.MODELS and (not candidates or candidates[0].name != requested):
+            raise GatewayError(400, "invalid_request_error", f"Model {requested} is not available: "
+                               "its provider is not configured", code="model_not_available")
         candidates = candidates[:1]
     if not candidates:
         raise GatewayError(502, "upstream_error", "No provider is configured for this team")
@@ -820,6 +842,7 @@ async def metrics(request: Request):
     values = {"tomato_requests_total": s.metrics["requests"], "tomato_errors_total": s.metrics["errors"],
               "tomato_fallbacks_total": s.metrics["fallbacks"], "tomato_cache_hits_total": s.metrics["cache_hits"],
               "tomato_cache_lookups_total": s.metrics["cache_lookups"],
+              "tomato_rejected_too_large_total": s.metrics["too_large"],
               "tomato_trace_dropped_total": s.publisher.dropped, "tomato_trace_queue_depth": s.publisher.queue.qsize()}
     try:  # what is waiting in Redis for the workers, which the in-process queue above cannot show
         queued = await asyncio.wait_for(tracing.backlog(s.trace_redis), 1.0)

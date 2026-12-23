@@ -1,0 +1,57 @@
+{
+  "date": "2026-12-23",
+  "cases": 3,
+  "status": "done",
+  "error": null,
+  "summary": [
+    {
+      "cases": 3,
+      "model": "gpt-4o-mini",
+      "errors": 0,
+      "version": 1,
+      "accuracy": 1.0,
+      "cost_inr": 0.005151,
+      "schema_cases": 1,
+      "avg_latency_ms": 1632.5,
+      "schema_compliance": 1.0
+    },
+    {
+      "cases": 3,
+      "model": "gemini-3.1-flash-lite",
+      "errors": 0,
+      "version": 1,
+      "accuracy": 1.0,
+      "cost_inr": 0.011008,
+      "schema_cases": 1,
+      "avg_latency_ms": 2597.2,
+      "schema_compliance": 1.0
+    },
+    {
+      "cases": 3,
+      "model": "gpt-4o-mini",
+      "errors": 0,
+      "version": 2,
+      "accuracy": 1.0,
+      "cost_inr": 0.014687,
+      "schema_cases": 1,
+      "avg_latency_ms": 2603.3,
+      "schema_compliance": 1.0
+    },
+    {
+      "cases": 3,
+      "model": "gemini-3.1-flash-lite",
+      "errors": 0,
+      "version": 2,
+      "accuracy": 1.0,
+      "cost_inr": 0.016873,
+      "schema_cases": 1,
+      "avg_latency_ms": 4839.7,
+      "schema_compliance": 1.0
+    }
+  ],
+  "promoted": {
+    "name": "support",
+    "production_version": 2
+  },
+  "reply_after_promotion": "{\"answer\": \"Tomato is an open-source router firmware based on Linux, designed for select Broadcom-based wireless routers to provide improved performance, stability, and advanced features.\"}"
+}

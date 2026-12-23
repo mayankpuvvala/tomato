@@ -7,12 +7,12 @@ from typing import Literal
 
 import asyncpg
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..bodylimit import BodyLimit
-from .. import config, db, guardrails, mcp_server, queries, routing
+from .. import config, db, errors, guardrails, mcp_server, queries, routing
 
 _mcp_app = mcp_server.mcp.streamable_http_app()
 
@@ -28,11 +28,12 @@ async def lifespan(app):
 
 app = FastAPI(title="Tomato AI Control Plane", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(BodyLimit)
+errors.install(app)
 
 
 @app.exception_handler(asyncpg.DataError)  # out-of-range numbers, NUL characters: the caller's mistake, not a 500
 async def bad_value(request, exc):
-    return JSONResponse({"detail": "a value is out of range or not valid text"}, status_code=422)
+    return errors.response(422, "a value is out of range or not valid text")
 
 
 def _token(request):
@@ -99,6 +100,13 @@ class TeamPatch(BaseModel):
 SUPER_FIELDS = {"budget_inr", "token_budget", "shadow"}  # they spend platform or team money
 
 
+def _available(model):
+    """Whether the model's provider has a key. A control plane deployed without any provider key cannot tell, so
+    it allows everything and the gateway refuses at call time."""
+    configured = config.providers()
+    return not configured or config.MODELS[model].provider in configured
+
+
 def _check(values):
     policies = [values.get("routing_policy"), *(values.get("routes") or {}).values()]
     if any(p is not None and p not in routing.POLICIES for p in policies):
@@ -107,6 +115,12 @@ def _check(values):
               *[values[k]["model"] for k in ("shadow", "ab") if values.get(k)]]
     if any(m not in config.MODELS for m in models):
         raise HTTPException(400, f"model must be one of {list(config.MODELS)}")
+    pinned = [values[k]["model"] for k in ("shadow", "ab") if values.get(k)]
+    if any(not _available(m) for m in pinned):
+        raise HTTPException(400, "that model's provider has no API key configured")
+    allowed = values.get("allowed_models")
+    if allowed and not any(_available(m) for m in allowed):
+        raise HTTPException(400, "none of the allowed models has a configured provider; the team could not be served")
 
 
 def _team(row):
@@ -326,6 +340,9 @@ async def create_eval(body: EvalIn):
     if any(v not in versions for v in body.versions):
         raise HTTPException(400, "unknown prompt version")
     _check({"allowed_models": body.models})
+    missing = [m for m in body.models if not _available(m)]
+    if missing:
+        raise HTTPException(400, f"no API key configured for the provider of: {', '.join(missing)}")
     snapshot = {"cases": cases, "messages": {str(v): versions[v] for v in body.versions},
                 "prices_usd_per_m": {m: [config.MODELS[m].in_usd, config.MODELS[m].out_usd] for m in body.models}}
     run_id = await app.state.pool.fetchval(
@@ -399,7 +416,7 @@ async def ui():
 @app.middleware("http")
 async def guard_mcp(request: Request, call_next):
     if request.url.path.startswith("/mcp") and not _is_super(_token(request)):
-        return JSONResponse({"detail": "super admin only"}, 401)
+        return errors.response(401, "super admin only")
     return await call_next(request)
 
 

@@ -11,7 +11,7 @@ document.documentElement.dataset.theme = theme;
 async function api(path, method = 'GET', body) {
   const r = await fetch(path, {method, headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'}, body: body && JSON.stringify(body)});
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail || r.status));
+  if (!r.ok) throw new Error((data.error && data.error.message) || 'Request failed: ' + r.status);
   return data;
 }
 function useLoad(path, every) {

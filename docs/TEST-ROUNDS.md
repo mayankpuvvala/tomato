@@ -106,3 +106,35 @@ the laptop with the test suite, so its latency numbers are not reported).
    `RemoteProtocolError: incomplete chunked read`); the gateway log gets a traceback. Expected the same error event as a
    provider failure. `tomato/gateway/app.py` `stream_response`, the `await settle()` after the chunk loop. Not introduced
    by this fix.
+
+## Round 3 (HEAD df2c0b0 plus the uncommitted working tree as of ~18:00: errors.py, heartbeat.py, 413 tracing)
+
+Targeted runs only, mock providers: `test_round1.py` 26 passed, `test_backend_gaps.py` + `test_cache_names.py` 83 passed.
+Full suite not run by the tester.
+
+1. **HIGH: one request can stall or exhaust the gateway through a schema `pattern`.** `tomato/guardrails.py:320`
+   `regex.compile(pattern)` has no bound on compile cost (the 0.2 s budget covers matching only), runs on the event loop
+   before any provider or budget work (`tomato/gateway/app.py:542`). Repro: chat with `response_format`
+   `{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object","properties":{"a":{"type":"string","pattern":"a{100000000}"}}}}}`.
+   Measured in `check_schema`: `a{1000000}` +249 MB; `a{5000000}` 3.8 s, +1.3 GB;
+   `(?:(?:(?:x{50}){50}){50}){50}` 6.4 s, +1.7 GB; `a{100000000}` still running after 180 s (stopped by hand).
+   At the gateway, `a{3000000}` stalled `/healthz` for 2.5 s. Expected: 400 `invalid_schema` at once.
+   Suggestion: cap the product of nested `{n}` counts before compiling.
+2. **MEDIUM: an eval of a model whose provider has no key is reported under that model.** Without `OPENAI_API_KEY`,
+   `POST /admin/evals` with `models:["gpt-4o-mini"]` -> 200, run `done`, `errors 0`, summary `model: gpt-4o-mini`; the mock
+   shows the only call went to groq `openai/gpt-oss-20b`. Expected: refused, or errors. `tomato/control/app.py:329`
+   checks only `config.MODELS`; `tomato/routing.py:42` drops the model and serves another. Related (low): a team with
+   `allowed_models:["gpt-4o-mini"]` is accepted and then every request is 502.
+3. **MEDIUM: gambling terms block ordinary food-app text** (`tomato/guardrails.py:188`): `what is the best bet on the menu`,
+   `you can bet on it, right?`, `can I bet on my order arriving on time` -> 400. `play_poker` passes.
+4. **LOW-MEDIUM: Aadhaar 0/1-prefixed numbers slip past the keyword** (`tomato/guardrails.py:53`): `my adhar number is
+   1234 5678 9012`, `my adhaar no 1234-5678-9012`, `UID 1234 5678 9012`, and a bare reply to the assistant asking for
+   the Aadhaar number, all reach the provider.
+5. **LOW: no-op values refused** (`tomato/gateway/app.py:292`): `logit_bias:{}`, `functions:[]`, `function_call:"none"` -> 400.
+
+Checked, no problem found: unsupported parameters otherwise; streamed tool calls with usage; schema match, repair, 422 and
+bad-schema 400; bounded pattern matching; queue Redis down, back and absent at start (requests 200, workers report
+unhealthy); eval budget/RPM clamps and the pooled ceiling under concurrency; `schema_valid`/`schema_compliance`; dataset
+schema refusal; shadow report and tab (redacted, no script execution); Keys dialog, revoke and confirm, team-admin
+isolation, token budget fields, no console errors; `seed_demo.py` twice; `compose_smoke.py` twice; OpenAI-shaped errors
+and 413s on all three services; heartbeats. `docker compose` itself was not run.
