@@ -113,10 +113,16 @@ class Limits:
     def __init__(self, redis, pool):
         self.redis, self.pool = redis, pool
 
-    async def check_rate(self, key_id, rpm, request_id):
-        """Returns seconds to wait, or None if the request is allowed."""
-        allowed, wait_ms = await self.redis.eval(_RATE, 1, f"rl:{key_id}", _now_ms(), rpm, request_id)
-        return None if int(allowed) else max(1, int(int(wait_ms) / 1000) + 1)
+    async def admit(self, key_id, rpm, request_id, team):
+        """Rate limit check and the spend that exhausted() needs, in one round trip.
+        Returns (seconds to wait or None if allowed, spend)."""
+        pipe = self.redis.pipeline(transaction=False)
+        pipe.eval(_RATE, 1, f"rl:{key_id}", _now_ms(), rpm, request_id)
+        pipe.hmget(self._keys(team["id"])[0], "cost", "tokens", "loaded")
+        if self._pooled(team):
+            pipe.hmget(self._keys(EVAL_POOL)[0], "cost", "loaded")
+        (allowed, wait_ms), *spend = await pipe.execute()
+        return (None if int(allowed) else max(1, int(int(wait_ms) / 1000) + 1)), spend
 
     def _keys(self, team_id):
         base = f"bud:{{{team_id}}}:{period()}"
@@ -144,9 +150,10 @@ class Limits:
         """Whether the platform-wide eval ceiling applies to this team."""
         return config.EVAL_TOTAL_BUDGET_INR is not None and team["name"].startswith("eval-")
 
-    async def exhausted(self, team):
+    async def exhausted(self, team, spend):
+        """spend is what admit() read. Totals missing from Redis are first rebuilt from the ledger."""
         key = self._keys(team["id"])[0]
-        cost, tokens, loaded = await self.redis.hmget(key, "cost", "tokens", "loaded")
+        cost, tokens, loaded = spend[0]
         if loaded is None:
             await self._load(team["id"])
             cost, tokens = await self.redis.hmget(key, "cost", "tokens")
@@ -155,8 +162,10 @@ class Limits:
         if team["token_budget"] is not None and int(tokens or 0) >= team["token_budget"]:
             return "tokens"
         if self._pooled(team):
-            await self._load(EVAL_POOL)
-            spent = await self.redis.hget(self._keys(EVAL_POOL)[0], "cost")
+            spent, loaded = spend[1]
+            if loaded is None:
+                await self._load(EVAL_POOL)
+                spent = await self.redis.hget(self._keys(EVAL_POOL)[0], "cost")
             if int(spent or 0) >= int(config.EVAL_TOTAL_BUDGET_INR * 1_000_000):
                 return "inr"
         return None
@@ -180,6 +189,28 @@ class Limits:
             if short:
                 await self.redis.eval(_SETTLE, 3, *self._keys(team["id"]), reservation_id, 0, 0)
         return short
+
+    async def allow_and_reserve(self, provider, team, reservation_id, cost, tokens):
+        """breaker_allow() and reserve() in one round trip. Returns (breaker state, exhausted budget or None)."""
+        token_limit = -1 if team["token_budget"] is None else team["token_budget"]
+        budgets = [(team["id"], self.cost_limit(team), token_limit)]
+        if self._pooled(team):
+            budgets.append((EVAL_POOL, int(config.EVAL_TOTAL_BUDGET_INR * 1_000_000), -1))
+        pipe = self.redis.pipeline(transaction=False)
+        pipe.eval(_ALLOW, 2, f"cb:{provider}", f"cb:{provider}:probe", _now_ms(),
+                  int(config.CB_COOLDOWN_S * 1000), int(config.UPSTREAM_TIMEOUT_S * 1000))
+        for budget_id, cost_limit, limit in budgets:
+            pipe.eval(_RESERVE, 3, *self._keys(budget_id), int(time.time()), config.RESERVATION_TTL_S,
+                      reservation_id, cost, tokens, cost_limit, limit)
+        state, *results = await pipe.execute()
+        if state != "open" and all(result == "ok" for result in results):
+            return state, None
+        for (budget_id, _, _), result in zip(budgets, results):  # undo, then reserve() sorts out why
+            if result == "ok":
+                await self.redis.eval(_SETTLE, 3, *self._keys(budget_id), reservation_id, 0, 0)
+        if state == "open":
+            return state, None
+        return state, await self.reserve(team, reservation_id, cost, tokens)
 
     async def settle(self, team, reservation_id, cost, tokens):
         await self.redis.eval(_SETTLE, 3, *self._keys(team["id"]), reservation_id, cost, tokens)

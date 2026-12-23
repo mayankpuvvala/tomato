@@ -27,21 +27,24 @@ it holds only UI code). A meta Content-Security-Policy allows same-origin resour
 Rule: all data is rendered as React text. No `innerHTML` or `dangerouslySetInnerHTML`.
 
 ## Views
-- **Dashboard** (super admin): requests, p50, p95, error rate, cache hit rate, fallbacks; 1h / 24h / 7d window
-  (`/admin/stats?hours=`); spend by team; provider failures; A/B table. The two charts are drawn from the latest 500
-  traces (`/admin/traces`), so they do not follow the time window; the card note says how many traces they show.
-- **Teams**: create (name, INR budget, optional token budget, routing policy, blocked topics), new key, usage, Keys, Edit
-  policy (token budget field, empty = no limit, plus a JSON patch of budget, routing, topics, cache, routes, shadow, A/B).
-  **Keys** opens a dialog listing the team's keys (id, prefix, requests per minute, active or revoked) with **Revoke** on
-  each active key, after a confirmation.
-- **Prompts**, **Evals**: save versions, promote, datasets (`contains`, `exact` or `json_schema`), runs (accuracy,
-  latency, cost, errors, schema compliance).
-- **Shadow** (super admin): primary vs shadow model (samples, errors, word-overlap similarity, latency, INR) and the
-  latest 20 sample pairs, PII redacted. Shadow traffic is switched on per team in Edit policy. Refreshes every 5 s.
-- **Traces**: table with a text filter over the loaded 100 rows; a side sheet shows one trace.
-- **My team** (team admin): budget bar, usage, policy, new key, keys, revoke.
-- Everywhere: Ctrl+K (Cmd+K) palette for navigation, theme and sign out; dark / light toggle (kept in `localStorage`);
-  errors and confirmations as toasts.
+Shared by all screens: tables with search, filter tabs, column sorting and paging; forms in dialogs; loading skeletons;
+empty states that say what to do next; messages that stay visible above an open dialog; a sticky header; dark and light
+themes; a narrow layout with a horizontal nav. Ctrl+K (Cmd+K) opens the command palette.
+
+- **Dashboard** (super admin): requests, p50, p95, error rate (red from 1%, amber for any server error), cache hit rate,
+  fallbacks; 1h / 24h / 7d window (`/admin/stats?hours=`); latency and volume charts from the latest 500 traces
+  (`/admin/traces`), with no line drawn across quiet spells and values on hover; spend by team (top 8, the rest summed,
+  "All" to expand); provider failures; A/B table.
+- **Teams**: search, All / Product / Eval test tabs, sort, 15 per page. New team, new key, usage, keys (revoke after a
+  confirmation) and policy (token budget, empty = no limit, plus a JSON patch) open in dialogs.
+- **Prompts**: search, versions as cards with the live one marked, Promote, New version (starts from the latest text).
+- **Evals**: datasets, New dataset, New run; runs with accuracy bars, the best row marked when results differ.
+- **Shadow** (super admin): primary vs shadow model and the latest 20 sample pairs, PII redacted. With no samples it
+  shows the steps to switch shadow traffic on.
+- **Traces**: latest 100 with search, Errors / Cache hits / Fallbacks tabs, sort, 20 per page. A row opens a side sheet:
+  latency, overhead, cost, tokens, a timeline of gateway overhead and each provider attempt, input, output (a small
+  Markdown subset built as React elements), details and the raw JSON (collapsed).
+- **My team** (team admin): budget bar, usage, policy, keys.
 
 ## Reused code and sources
 Only MIT, Apache-2.0 and ISC code. No repository script or package install script was run.

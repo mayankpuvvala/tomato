@@ -21,7 +21,7 @@ log = []
 
 def reset():
     state.clear()
-    state.update({p: {"fail_status": None, "fail_times": 0, "delay_ms": 0, "content": None,
+    state.update({p: {"fail_status": None, "fail_times": 0, "delay_ms": int(os.environ.get("MOCK_DELAY_MS", "0")), "content": None,
                       "contents": [], "tool_call": None, "die_after_chunks": None, "verdict": None} for p in PROVIDERS})
     log.clear()
 
@@ -144,4 +144,4 @@ async def chat(provider: str, request: Request):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("MOCK_PORT") or os.environ.get("PORT") or 8100), log_level="warning")
+    uvicorn.run("tomato.mockprovider:app", workers=int(os.environ.get("MOCK_WORKERS", "1")), host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("MOCK_PORT") or os.environ.get("PORT") or 8100), log_level="warning")

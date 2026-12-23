@@ -136,5 +136,8 @@ def test_9_dashboard_hit_rate_is_hits_over_lookups(stack, team):
 
 
 def test_10_bar_list_cards_are_bounded():
-    css = (Path(__file__).parent.parent / "tomato" / "web" / "app.css").read_text(encoding="utf-8")
-    assert re.search(r"\.card:has\(\.barrow\)\s*\{[^}]*max-height[^}]*overflow", css)
+    web = Path(__file__).parent.parent / "tomato" / "web"
+    css = (web / "app.css").read_text(encoding="utf-8")
+    assert re.search(r"\.barscroll\s*\{[^}]*max-height[^}]*overflow", css)
+    js = (web / "app.js").read_text(encoding="utf-8")
+    assert js.count("<${BarList}") == js.count('<div class="barscroll"><${BarList}') > 0

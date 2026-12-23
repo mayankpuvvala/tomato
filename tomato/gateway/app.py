@@ -53,12 +53,19 @@ async def _no_reset(conn):
     pass
 
 
+async def warm_up(s):
+    with contextlib.suppress(Exception):  # Redis down at start-up is handled per request
+        await asyncio.gather(*(s.redis.ping() for _ in range(int(config.env("REDIS_POOL_MIN", "8")))))
+
+
 @asynccontextmanager
 async def lifespan(app):
     s = app.state
     # The gateway sets no session state, so returning a connection needs no extra RESET round trip
     # (asyncpg still rolls back an open transaction before this runs).
-    s.pool = await db.connect(size=int(config.env("DB_POOL", "20")), reset=_no_reset)
+    # Connections are opened up front: opening one during a burst adds its handshake to requests' latency.
+    size = int(config.env("DB_POOL", "20"))
+    s.pool = await db.connect(size=size, min_size=min(size, int(config.env("DB_POOL_MIN", "2"))), reset=_no_reset)
     s.providers = config.providers()  # the environment is fixed for the life of the process
     # A blocking pool queues under load instead of failing with "Too many connections".
     s.redis = redis_async.Redis(connection_pool=redis_async.BlockingConnectionPool.from_url(
@@ -71,7 +78,8 @@ async def lifespan(app):
                                                    socket_timeout=2, socket_connect_timeout=2)
     s.publisher = tracing.Publisher(s.trace_redis)
     s.publisher.start()
-    s.auth_cache = {}
+    s.auth_cache, s.auth_loading = {}, {}
+    await warm_up(s)
     s.metrics = {"requests": 0, "errors": 0, "cache_hits": 0, "cache_lookups": 0, "fallbacks": 0, "too_large": 0}
     yield
     await s.publisher.stop()
@@ -107,19 +115,55 @@ async def _gateway_error(_, exc):
     return JSONResponse(exc.body(), exc.status, exc.headers)
 
 
+async def load_identity(s, digest):
+    """One query for the key and its team. The result expires AUTH_CACHE_S after the query was sent."""
+    sent = time.monotonic()
+    row = await s.pool.fetchrow(
+        "SELECT t.*, k.id AS key_id, k.rpm AS key_rpm FROM api_keys k JOIN teams t ON t.id=k.team_id "
+        "WHERE k.key_hash=$1 AND NOT k.revoked", digest)
+    if not row:
+        s.auth_cache.pop(digest, None)
+        return None
+    team = dict(row)
+    key = {"id": team.pop("key_id"), "team_id": team["id"], "rpm": team.pop("key_rpm")}
+    s.auth_cache[digest] = (sent + config.AUTH_CACHE_S, key, team)
+    return key, team
+
+
+def shared_load(s, digest):
+    """One lookup per key at a time, however many requests are waiting for it."""
+    task = s.auth_loading.get(digest)
+    if not task:
+        task = s.auth_loading[digest] = asyncio.create_task(load_identity(s, digest))
+
+        def done(finished):
+            s.auth_loading.pop(digest, None)
+            if not finished.cancelled() and finished.exception():
+                log.warning("key lookup failed: %s", type(finished.exception()).__name__)
+
+        task.add_done_callback(done)
+    return task
+
+
 async def authenticate(s, request):
     header = request.headers.get("authorization", "")
     key = header[7:].strip() if header.lower().startswith("bearer ") else ""
     digest = db.hash_key(key)
     hit = s.auth_cache.get(digest)
-    if hit and hit[0] > time.monotonic():
+    remaining = hit[0] - time.monotonic() if hit else 0
+    if remaining > 0:
+        # A key in use is re-read in the background, so requests do not wait for the database. An entry is
+        # still never served after it expires: revocation takes effect within AUTH_CACHE_S, as before.
+        if remaining < config.AUTH_CACHE_S / 2:
+            shared_load(s, digest)
         return hit[1], hit[2]
-    row = key and await s.pool.fetchrow("SELECT id, team_id, rpm FROM api_keys WHERE key_hash=$1 AND NOT revoked", digest)
-    if not row:
+    found = None
+    if key:
+        lookup = asyncio.shield(shared_load(s, digest)) if config.AUTH_CACHE_S > 0 else load_identity(s, digest)
+        found = await lookup
+    if not found:
         raise GatewayError(401, "invalid_api_key", "Incorrect API key provided")
-    team = dict(await s.pool.fetchrow("SELECT * FROM teams WHERE id=$1", row["team_id"]))
-    s.auth_cache[digest] = (time.monotonic() + config.AUTH_CACHE_S, dict(row), team)
-    return dict(row), team
+    return found
 
 
 class Context:
@@ -349,15 +393,24 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
     estimate = estimate_tokens(body["messages"], body.get("tools"))
     skipped, last_error, attempted = [], None, False
 
-    async def one_provider(model, attempts):
+    async def one_provider(model, attempts, reserved=False):
+        """reserved: the first attempt's budget (at max_tokens) is already held."""
         nonlocal last_error, attempted
         for number in range(attempts):
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
             reservation = f"{ctx.id}:{len(ctx.attempts)}"
+            held = reserved and number == 0
+            if remaining <= 0:
+                if held:
+                    await s.limits.settle(ctx.team, reservation, 0, 0)
+                return None
             explicit = body.get("max_tokens") or body.get("max_completion_tokens")
-            for cap in [max_tokens] if explicit else [max_tokens, *(c for c in (256, 128) if c < max_tokens)]:
+            caps = [max_tokens] if explicit else [max_tokens, *(c for c in (256, 128) if c < max_tokens)]
+            if held:
+                cap, out_tokens, short = max_tokens, max_tokens * (body.get("n") or 1), None
+                caps = []
+            for cap_ in caps:
+                cap = cap_
                 out_tokens = cap * (body.get("n") or 1)
                 short = await s.limits.reserve(ctx.team, reservation, model.cost_micro_inr(estimate, out_tokens),
                                                estimate + out_tokens)
@@ -416,13 +469,15 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
             ctx.attempts.append({"provider": model.provider, "model": model.name, "status": 503,
                                  "error": "chaos: provider failing", "ms": 0})
             continue
-        state = await s.limits.breaker_allow(model.provider)
+        out = max_tokens * (body.get("n") or 1)
+        state, short = await s.limits.allow_and_reserve(model.provider, ctx.team, f"{ctx.id}:{len(ctx.attempts)}",
+                                                        model.cost_micro_inr(estimate, out), estimate + out)
         if state == "open":
             skipped.append(model)
             ctx.attempts.append({"provider": model.provider, "model": model.name, "status": 0,
                                  "error": "circuit open", "ms": 0})
             continue
-        outcome = await one_provider(model, 1 if state == "probe" else config.MAX_ATTEMPTS_PER_PROVIDER)
+        outcome = await one_provider(model, 1 if state == "probe" else config.MAX_ATTEMPTS_PER_PROVIDER, not short)
         if outcome:
             return outcome
     if not attempted and skipped:  # every usable breaker is open: one last-resort try beats a certain failure
@@ -524,7 +579,7 @@ async def chat(request: Request):
 async def handle(ctx, request):
     s = ctx.s
     ctx.key, ctx.team = await authenticate(s, request)
-    wait = await s.limits.check_rate(ctx.key["id"], ctx.key["rpm"], ctx.id)
+    wait, spend = await s.limits.admit(ctx.key["id"], ctx.key["rpm"], ctx.id, ctx.team)
     if wait:
         raise GatewayError(429, "rate_limit_exceeded", f"Rate limit of {ctx.key['rpm']} requests per minute reached",
                            headers={"Retry-After": str(wait)})
@@ -569,7 +624,7 @@ async def handle(ctx, request):
     ctx.messages = messages
     if topic:
         raise GatewayError(400, "content_blocked", f"This request touches a blocked topic: {topic}")
-    short = await s.limits.exhausted(ctx.team)
+    short = await s.limits.exhausted(ctx.team, spend)
     if short:
         raise GatewayError(429, "budget_exceeded", f"Team budget exceeded ({short} budget)")
 
