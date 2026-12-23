@@ -1,0 +1,73 @@
+# Test rounds
+
+## Round 1 (2026-12-23)
+
+Working tree as of this round. No product code changed. Local mock providers only.
+
+**Suite:** `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider` -> **210 passed** in 414.94 s, exit 0.
+
+**Black box** (`DevStack`, `CB_COOLDOWN_S=3`, `UPSTREAM_TIMEOUT_S=3`): no failures in openai SDK chat / stream / usage /
+tool calls (plain and streamed), auth and validation errors, chaos hook, fallback on 400/401/403/429/500/timeout, mid-stream
+death, breaker open and recovery, RPM limit under concurrency (5 of 40 passed at rpm=5), token budget under concurrency,
+cache isolation / TTL / `allowed_models`, prompt versions and promote, eval run, shadow and A/B, team-admin scoping, key
+revoke, traces, refund agent (scripted confirm flow), MCP over HTTP, Redis flush and Redis restart, client disconnect
+billing, 200 streams at 50 concurrency (all completed), admin UI (all five pages, no console or HTTP errors, no overflow
+at 390 px).
+
+### Problems (all reproduced)
+
+"team" = a new team and key. `<ADMIN>` = super admin token.
+
+#### 1. Medium: semantic cache answers a different question
+- Send `what is a glass of wine`, then `what is a wine glass` with the same key.
+- Expected: second is `x-tomato-cache: miss`. Actual: `hit` (the answer to the first). Same for `what is a cup of tea` / `explain tea cups`.
+- Cause: the "X of Y" -> "Y X" rewrite, `tomato/cache.py:53`. Mock embeddings are bag-of-words; with real embeddings the hit also needs similarity >= 0.92, but the word-order guard is what should stop it.
+- Smaller case: `what is new` then `what is news` -> `hit` (plural stripping, `tomato/cache.py:50`).
+
+#### 2. Medium: common sample Aadhaar number reaches the provider
+- Content `aadhaar 1234 5678 9012` or `aadhaar 1234-5678-9012`, `X-Tomato-Cache: off`; read `GET {mock}/__requests`.
+- Expected: `[AADHAAR_REDACTED]`. Actual: unchanged.
+- `tomato/guardrails.py:37` requires a first digit 2-9. Real Aadhaar numbers follow that, but an evaluator is likely to type 1234...
+- Related: `my number is nine eight seven six five four three two one zero` is not redacted, while the Hindi spoken form is (`tomato/guardrails.py:46`).
+
+#### 3. Medium: small budgets reject the first request with nothing spent
+- `POST /api/eval/team {"budget_inr": 0.02}`, or `POST /admin/teams {"token_budget": 1000}` + key; send `hi`.
+- Expected: request succeeds until the budget is used. Actual: 429 `budget_exceeded` on the first call. `budget_inr` 0.05 and `token_budget` 5000 pass.
+- The reservation assumes `DEFAULT_MAX_TOKENS`=1024 output tokens when the client sends no `max_tokens`: `tomato/gateway/app.py:281`, `tomato/config.py:29`.
+
+#### 4. Low-medium: out-of-range values and NUL give a plain-text 500
+| Request | Where |
+|---|---|
+| `POST /api/eval/team {"rpm": 1000000000000}` | `tomato/gateway/app.py:740` |
+| `POST /admin/teams/{id}/keys {"rpm": 1000000000000}` | `tomato/control/app.py:157` |
+| `POST /admin/teams {"name":"x","budget_inr":1e20}` or `"token_budget": 1e30` as an integer | `tomato/control/app.py:68` |
+| `POST /admin/teams {"name":"a\u0000b"}`, `POST /admin/prompts` with `\u0000` in content | `tomato/control/app.py:68` |
+| `GET /admin/teams/999999999999`, `GET /admin/traces?team_id=999999999999` | `tomato/control/app.py:133`, `:345` |
+| `POST /admin/prompts/{name}/promote {"version": 1000000000000}` | `tomato/control/app.py:213` |
+
+Expected 400/422 (404 for unknown ids). Actual 500 `Internal Server Error`. Also `POST /admin/teams {"name":""}` returns 200.
+
+#### 5. Low: a cache hit has no `x-tomato-provider` / `x-tomato-model`
+- Send `name a popular sport` twice; the second response (`hit`) lacks both headers, which `docs/SPEC.md` lists as response headers (`tomato/gateway/app.py:135`).
+- With `X-Tomato-Chaos: fail-provider=<the provider that produced it>` the same cached answer is returned as a hit.
+
+#### 6. Low: about 1% of agent correlation ids are mangled by redaction
+- `guardrails.safe_id("agent-" + uuid4().hex[:16])` over 100,000 ids: 1.04% changed, e.g. `agent-f886559900164d2b` -> `agent-f[AADHAAR_REDACTED]d2b`.
+- Expected: the trace keeps the id `/chat` returned. Lookup by the original id still works (the query is redacted the same way), but the stored and displayed id differs. `tomato/guardrails.py:81` exempts only dashed UUIDs.
+
+#### 7. Low: blocked topics still evaded by punctuation and digit substitution
+- Team with `blocked_topics: ["cricket","stock tips","gambling"]`; `stock-tips please`, `what about a c.r.i.c.k.e.t`, `cr1cket news` -> 200. Expected 400 `content_blocked`. `tomato/guardrails.py` `blocked_topic`.
+
+#### 8. Low: Redis down takes the whole gateway down with 500
+- Kill the DevStack redis process; any chat -> 500 `internal_error` after about 2 s; `GET /healthz` -> 500. Recovers by itself when Redis returns.
+- Expected at least 503 with a clear message. `tomato/gateway/app.py` `handle` (rate check) and `healthz`.
+
+#### 9. Low: dashboard cache hit rate disagrees with `/metrics`
+- Same run: `tomato_cache_hits_total 10` / `tomato_cache_lookups_total 57` (17.5%), while `/admin/stats` showed about 4% (hits over every request that was a hit or called a provider, including cache bypasses). `tomato/queries.py` `stats`. State the definition or use lookups.
+
+#### 10. Cosmetic: "Spend by team" card lists every team
+- With about 30 teams the card stretches its grid row and leaves a large empty area under the latency chart. `tomato/web/app.js` `Dashboard`.
+
+### Not tested
+Real providers, any deployed URL, Docker Compose, MCP over stdio, a valid overhead measurement (the 50-stream run shared
+the laptop with the test suite, so its latency numbers are not reported).
