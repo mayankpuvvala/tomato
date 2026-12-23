@@ -695,7 +695,7 @@ async def maybe_store(ctx, scope_key, query, embedding, model_name, choices):
     choice = choices[0]
     content = choice["message"].get("content")
     if (choice["finish_reason"] == "stop" and content and not choice["message"].get("tool_calls")
-            and not guardrails.redact(content)[1]):  # answers containing PII are never cached
+            and not guardrails.redact(cache.without_role_addresses(content))[1]):  # answers with PII are never cached
         await cache.store(ctx.s.pool, ctx.team["id"], scope_key, query, embedding,
                           {"model": model_name, "choices": choices}, ctx.team["cache_ttl_s"])
 

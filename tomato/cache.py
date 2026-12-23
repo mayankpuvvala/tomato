@@ -148,6 +148,15 @@ def may_match(a, b):
     return True
 
 
+# A shared mailbox ("support@...") is nobody's personal data, and models often quote one in a public answer.
+_ROLE_ADDRESS = re.compile(r"(?<![\w.+-])(?:support|help|helpdesk|care|customercare|customerservice|customersupport|"
+                           r"info|contact|service|billing|refunds?|orders|feedback)@[\w-]+(?:\.[\w-]+)+", re.I)
+
+
+def without_role_addresses(text):
+    return _ROLE_ADDRESS.sub(" ", text)
+
+
 def eligible(body, messages, redactions):
     """Returns the query text to cache on, or None (bypass)."""
     if body.get("tools") or body.get("functions") or body.get("response_format") or redactions:
