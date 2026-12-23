@@ -1,5 +1,7 @@
 # Requirements audit: re-audit (2026-12-23, about 17:50 IST)
 
+> Later the same day: deployed to Railway, every contract checked live with real providers, and the repo made public. The load target stays unreliable (docs/loadtest-railway.md).
+
 Role: independent QA auditor. Only this file was written. Baseline: the original brief and master prompt, not only
 `docs/REQUIREMENTS.md`.
 
