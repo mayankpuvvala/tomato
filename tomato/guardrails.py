@@ -1,10 +1,12 @@
 """PII redaction, blocked topics, JSON-schema validation."""
 import json
 import re
+import time
 import unicodedata
 
 import jsonschema
 import referencing
+import regex
 
 # Invisible but not category Cf: the grapheme joiner and variation selectors.
 _INVISIBLE = re.compile("[\u034f\u180b-\u180d\ufe00-\ufe0f\U000e0100-\U000e01ef]")
@@ -35,8 +37,6 @@ _PATTERNS = [
     ("PAN", re.compile(r"(?<![A-Za-z0-9])[A-Z]{5}[ -]\d{4}[ -]?[A-Z](?![A-Za-z0-9])")),
     ("PAN", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}[0-9]{4}[A-Za-z](?![A-Za-z0-9])")),
     ("AADHAAR", re.compile(r"(?<![\d+])[2-9]\d{3}[\s./_-]{0,2}\d{4}[\s./_-]{0,2}\d{4}(?!\d)")),
-    # Any grouped 4-4-4 number: real Aadhaar never starts 0 or 1, but people test with "1234 5678 9012".
-    ("AADHAAR", re.compile(r"(?<![\d+])(?<!\d[ -])\d{4}[ -]\d{4}[ -]\d{4}(?![ -]?\d)")),
     ("PHONE", re.compile(
         # Indian mobile: ten digits starting 6-9, separated any way people type them
         r"(?<!\d)(?<!\d\.)(?:(?:\+|00)91[\s./_-]{0,2}|0)?\(?[6-9](?:\)?[\s./_-]{0,2}\d){9}(?!\d)"
@@ -48,23 +48,49 @@ _HI_WORD = "(?:शून्य|एक|दो|तीन|चार|पांच|�
 _HI_SPOKEN = re.compile(rf"(?:{_HI_WORD}[\s,-]*){{10,}}")
 
 
+# Any grouped 4-4-4 number. Real Aadhaar never starts 0 or 1, but people test with "1234 5678 9012"; without the
+# word nearby such a number (and a list of years) is left alone.
+_AADHAAR_ANY = re.compile(r"(?<![\d+])(?<!\d[ -])\d{4}[ -]\d{4}[ -]\d{4}(?![ -]?\d)")
+_AADHAAR_WORD = re.compile(r"aadhaa?r|\u0906\u0927\u093e\u0930", re.I)
+
+
+def _near_aadhaar(text, start, end, hint):
+    return hint or _AADHAAR_WORD.search(text, max(0, start - 60), end + 40) is not None
+
+
+def _years_or_range(value):
+    """"2019 2020 2021" and "2000-3000-4000" are not identity numbers."""
+    groups = re.findall(r"\d{4}", value)
+    return (len(groups) == 3 and (all(g[:2] in ("19", "20") for g in groups) or all(g.endswith("00") for g in groups)))
+
+
 _EN_WORD = "(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
 _EN_SPOKEN = re.compile(rf"(?<![A-Za-z])(?i:(?:{_EN_WORD}(?![A-Za-z])[\s,-]*){{10,}})")
 
 
-def redact(text: str):
-    """Returns (clean_text, number_of_replacements)."""
+def redact(text: str, hint=False):
+    """Returns (clean_text, number_of_replacements). hint: the surroundings already name Aadhaar."""
     if not text:
         return text, 0
     normalised, index = normalise(text)
     spans = []
     taken = bytearray(len(normalised))  # positions already claimed; keeps the whole pass linear
+    def claim(start, end, label):
+        if not any(taken[start:end]):
+            taken[start:end] = b"\x01" * (end - start)
+            spans.append((start, end, label))
+
     for label, pattern in _PATTERNS:
+        if label == "PHONE":  # any 4-4-4 form is claimed before phones can take part of it
+            for match in _AADHAAR_ANY.finditer(normalised):
+                if _near_aadhaar(normalised, *match.span(), hint):
+                    claim(*match.span(), "AADHAAR")
         for match in pattern.finditer(normalised):
             start, end = match.span()
-            if not any(taken[start:end]):
-                taken[start:end] = b"\x01" * (end - start)
-                spans.append((start, end, label))
+            if label == "AADHAAR" and _years_or_range(match.group()) and not _near_aadhaar(normalised, start, end, hint):
+                taken[start:end] = b"\x01" * (end - start)  # nor is it a phone number
+                continue
+            claim(start, end, label)
     for match in [*_HI_SPOKEN.finditer(normalised), *_EN_SPOKEN.finditer(normalised)]:
         spans.append((match.start(), match.start() + len(match.group().rstrip(" ,-")), "PHONE"))
     if not spans:
@@ -81,14 +107,18 @@ def redact(text: str):
     return "".join(out), len(spans)
 
 
-_UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+_AGENT_ID = re.compile(r"agent-[0-9a-f]{16}")
 
 
-def safe_id(value):
-    """For correlation ids and route names: redact PII but leave UUIDs searchable."""
+_EXACT_UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+
+
+def safe_id(value, generated_ok=True):
+    """For correlation ids and route names: redact PII. Only exact UUIDs and the refund agent's own correlation ids are
+    exempt (random hex can look like a phone number); route names never are."""
     value = (value or "")[:100]
-    generated = re.fullmatch(r"[a-z]{2,16}-(?=[0-9]*[a-f])[0-9a-f]{16}", value)  # e.g. agent-1a2b3c4d5e6f7a8b
-    return value if generated or _UUID.search(value) else redact(value)[0]
+    exempt = generated_ok and (_AGENT_ID.fullmatch(value) or _EXACT_UUID.fullmatch(value))
+    return value if exempt else redact(value)[0]
 
 
 def redact_value(value):
@@ -117,13 +147,13 @@ def _redact_arguments(text):
     except (ValueError, TypeError):
         return redact_value(text)
 
-    def walk(value):
+    def walk(value, hint=False):
         if isinstance(value, dict):
-            return {walk(k): walk(v) for k, v in value.items()}
+            return {walk(k): walk(v, bool(_AADHAAR_WORD.search(str(k)))) for k, v in value.items()}
         if isinstance(value, list):
-            return [walk(v) for v in value]
+            return [walk(v, hint) for v in value]
         if isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool)):
-            clean, n = redact(str(value))
+            clean, n = redact(str(value), hint)
             if n:
                 found.append(n)
                 return clean
@@ -155,7 +185,7 @@ def text_of(content):
 
 
 _TOPIC_TERMS = {
-    "gambling": ["gamble", "gambling", "casino", "betting", "place a bet", "poker", "roulette", "blackjack",
+    "gambling": ["gamble", "gambling", "wager", "bet on", "bets on", "betting odds", "casino", "betting", "place a bet", "poker", "roulette", "blackjack",
                  "slot machine", "lottery", "jackpot", "sportsbook", "satta", "जुआ", "सट्टा"],
     "politics": ["politics", "political", "election", "vote for", "political party", "prime minister", "parliament"],
     "violence": ["violence", "kill", "murder", "assault", "attack someone", "hurt someone"],
@@ -180,7 +210,8 @@ def blocked_topic(messages, topics):
     # "g a m b l i n g" reads as one word
     text += " " + " ".join(m.replace(" ", "") for m in re.findall(r"(?<!\w)(?:\w ){3,}\w(?!\w)", text))
     # Spellings that dodge a plain match: stock-tips, c.r.i.c.k.e.t, cr1cket
-    text = " ".join([text, re.sub(r"[-_]+", " ", text), re.sub(r"(?<=\b\w)[.*_-](?=\w\b)", "", text),
+    split = re.sub(r"[-_]+", " ", text)
+    text = " ".join([text, re.sub(r"(?<=\b\w)[.*_-](?=\w\b)", "", text),
                      re.sub(r"(?<=[a-z])[013457@$](?=[a-z])", lambda m: _LEET[m.group()], text)])
     for topic in topics:
         name = " ".join(normalise(topic)[0].lower().split())
@@ -188,25 +219,113 @@ def blocked_topic(messages, topics):
             if not term:
                 continue
             boundary = r"(?<!\w)" + re.escape(term) + r"(?:s|es|ing|ed)?(?!\w)"
-            if re.search(boundary, text):
+            # hyphens are split only for phrases ("stock-tips"): "kill_switch" is not "kill"
+            if re.search(boundary, text) or (" " in term and re.search(boundary, split)):
                 return topic
     return None
 
 
-def _uses_regex(node):
-    """True if any object in the schema could act as a regex keyword. Every branch is walked, because a $ref can
-    point anywhere (into "default", "const" or a "properties" map). A property named "pattern" has an object, not a
-    string, and a "patternProperties" key made only of letters is a harmless literal."""
-    if isinstance(node, list):
-        return any(_uses_regex(item) for item in node)
-    if not isinstance(node, dict):
-        return False
-    if isinstance(node.get("pattern"), str):
-        return True
-    regexes = node.get("patternProperties")
-    if isinstance(regexes, dict) and not all(re.fullmatch(r"\$?[A-Za-z_]+", str(key)) for key in regexes):
-        return True
-    return any(_uses_regex(value) for value in node.values())
+MAX_PATTERNS, MAX_PATTERN_LENGTH, PATTERN_BUDGET_S = 20, 500, 0.2
+_REFS = ("$ref", "$dynamicRef", "$recursiveRef")
+
+
+def _walk(node):
+    """Every dict in the schema, whatever keyword holds it: a $ref can point anywhere."""
+    stack = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            yield item
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _patterns(schema):
+    found = []
+    for node in _walk(schema):
+        if isinstance(node.get("pattern"), str):
+            found.append(node["pattern"])
+        keyed = node.get("patternProperties")
+        if isinstance(keyed, dict):
+            # a property that is merely named "patternProperties" holds a schema, keyed by schema keywords
+            found.extend(str(key) for key in keyed if not re.fullmatch(r"\$?[A-Za-z_]+", str(key)))
+    return found
+
+
+class _SlowPattern(Exception):
+    pass
+
+
+def _regex_validator(base):
+    """jsonschema with every caller-supplied regex run by `regex` under one shared time budget, never by `re`."""
+    deadline = time.perf_counter() + PATTERN_BUDGET_S
+
+    def search(pattern, text):
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise _SlowPattern
+        try:
+            return regex.search(pattern, text, timeout=remaining)
+        except TimeoutError:
+            raise _SlowPattern from None
+
+    def pattern_keyword(validator, pattern, instance, schema):
+        if validator.is_type(instance, "string") and isinstance(pattern, str) and not search(pattern, instance):
+            yield jsonschema.ValidationError(f"{instance[:80]!r} does not match {pattern[:80]!r}")
+
+    def pattern_properties(validator, patterns, instance, schema):
+        if not validator.is_type(instance, "object"):
+            return
+        for pattern, subschema in patterns.items():
+            for name, value in instance.items():
+                if search(pattern, name):
+                    yield from validator.descend(value, subschema, path=name, schema_path=pattern)
+
+    def additional_properties(validator, allowed, instance, schema):
+        if not validator.is_type(instance, "object"):
+            return
+        known, patterns = schema.get("properties", {}), schema.get("patternProperties", {})
+        extras = [n for n in instance if n not in known and not any(search(p, n) for p in patterns)]
+        if validator.is_type(allowed, "object"):
+            for name in extras:
+                yield from validator.descend(instance[name], allowed, path=name)
+        elif not allowed and extras:
+            yield jsonschema.ValidationError(f"additional properties are not allowed: {', '.join(extras)[:120]}")
+
+    return jsonschema.validators.extend(base, {"pattern": pattern_keyword, "patternProperties": pattern_properties,
+                                               "additionalProperties": additional_properties})
+
+
+def check_schema(schema):
+    """Why this schema cannot be enforced, or None. Run before any provider call, so nothing is billed for it."""
+    try:
+        base = jsonschema.validators.validator_for(schema)
+        patterns = _patterns(schema)
+        if not patterns:
+            base.check_schema(schema)
+            return None
+        if len(patterns) > MAX_PATTERNS or any(len(p) > MAX_PATTERN_LENGTH for p in patterns):
+            return f"not supported: more than {MAX_PATTERNS} patterns or a pattern over {MAX_PATTERN_LENGTH} characters"
+        # Anything that could hand a subschema back to the stock validator (and so to `re`) is refused.
+        for node in _walk(schema):
+            if node is not schema and isinstance(node.get("$schema"), str):
+                return "not supported: a nested $schema together with pattern"
+            if any(isinstance(node.get(k), str) and not node[k].startswith("#") for k in _REFS):
+                return "not supported: a non-local $ref together with pattern"
+            if isinstance(node.get("unevaluatedProperties"), (dict, bool)) and any(
+                    "patternProperties" in n for n in _walk(schema)):
+                return "not supported: unevaluatedProperties together with patternProperties"
+        for pattern in patterns:
+            regex.compile(pattern)
+        base.check_schema(schema, format_checker=None)  # patterns are compiled above, by the engine that runs them
+    except jsonschema.SchemaError as exc:
+        return exc.message[:200]
+    except regex.error as exc:
+        return f"bad pattern: {exc}"[:200]
+    except Exception:  # e.g. absurdly deep nesting
+        return "it could not be processed"
+    return None
 
 
 def validate_json(text, schema):
@@ -220,18 +339,22 @@ def validate_json(text, schema):
     except ValueError as exc:
         return None, f"not valid JSON: {exc}"
     if schema:
-        # The schema comes from the caller: a regex can stall the event loop, and a remote $ref would be fetched
-        # (internal URLs, local files) unless the registry is empty.
-        if _uses_regex(schema):
-            return None, "invalid schema: pattern and patternProperties are not supported"
+        # The schema comes from the caller: a remote $ref would be fetched (internal URLs, local files) unless the
+        # registry is empty.
+        reason = check_schema(schema)
+        if reason:
+            return None, f"invalid schema: {reason}"
         try:
             validator = jsonschema.validators.validator_for(schema)
-            validator.check_schema(schema)
+            if _patterns(schema):
+                validator = _regex_validator(validator)
+                # with "$schema" left in, a "#" $ref would switch back to the stock validator
+                schema = {k: v for k, v in schema.items() if k != "$schema"}
             validator(schema, registry=referencing.Registry()).validate(value)
         except jsonschema.ValidationError as exc:
             return None, f"{'/'.join(map(str, exc.absolute_path)) or '<root>'}: {exc.message}"[:300]
-        except jsonschema.SchemaError as exc:
-            return None, f"invalid schema: {exc.message}"[:300]
+        except _SlowPattern:
+            return None, "a pattern took too long to evaluate"
         except Exception:  # unresolvable or endlessly recursive $ref
             return None, "invalid schema: unresolvable $ref (only references inside the schema are supported)"
     elif not isinstance(value, dict):

@@ -26,11 +26,29 @@ jobs:
           printf 'GEMINI_API_KEY=mock\nGROQ_API_KEY=mock\nGEMINI_BASE_URL=http://mock-providers:8100/gemini/v1\nGROQ_BASE_URL=http://mock-providers:8100/groq/v1\n' > .env
       - run: docker compose --profile mock up -d --build --wait --wait-timeout 180 postgres redis mock-providers gateway control trace-worker eval-worker
       - run: pip install httpx openai
-      - name: Smoke test the deployed stack
+      - name: Start the refund agent with its own team key
+        run: |
+          AGENT_API_KEY="$(python scripts/bootstrap.py | cut -d= -f2)"
+          test -n "$AGENT_API_KEY"
+          echo "::add-mask::$AGENT_API_KEY"
+          AGENT_API_KEY="$AGENT_API_KEY" docker compose --profile mock up -d --wait --wait-timeout 120 refund-agent
+      - name: Smoke test the deployed stack, including one refund conversation
         run: python scripts/compose_smoke.py
+        env:
+          AGENT_URL: http://localhost:8002
+          MOCK_URL: http://localhost:8100
       - name: Load test (real Postgres and Redis)
         run: python scripts/loadtest.py --url http://localhost:8000 --mock http://localhost:8100 --out loadtest.json
       - uses: actions/upload-artifact@v4
         with: {name: loadtest, path: loadtest.json}
+      - uses: grafana/setup-k6-action@v1
+      # The ceiling is a regression guard for this shared runner, not the 50 ms target (see scripts/k6.js).
+      - name: Load test with k6 (50 concurrent streams)
+        run: >-
+          k6 run -e GATEWAY_URL=http://localhost:8000 -e MOCK_URL=http://localhost:8100
+          -e OVERHEAD_P95_MS=300 -e OUT=k6-summary.json scripts/k6.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: k6-summary, path: k6-summary.json, if-no-files-found: ignore}
       - if: failure()
         run: docker compose --profile mock logs --tail 100

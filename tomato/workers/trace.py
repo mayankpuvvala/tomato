@@ -34,7 +34,7 @@ async def write(pool, event):
 
 async def main():
     pool = await db.connect(size=5)
-    redis = redis_async.from_url(config.REDIS_URL, decode_responses=True)
+    redis = redis_async.from_url(config.TRACE_REDIS_URL, decode_responses=True)
     consumer = f"trace-{os.getpid()}"
     ready = False
     while True:

@@ -11,7 +11,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .cache import content_words
+from .cache import VERIFY_PROMPT, content_words
 
 app = FastAPI()
 PROVIDERS = ("gemini", "groq")
@@ -22,7 +22,7 @@ log = []
 def reset():
     state.clear()
     state.update({p: {"fail_status": None, "fail_times": 0, "delay_ms": 0, "content": None,
-                      "contents": [], "tool_call": None, "die_after_chunks": None} for p in PROVIDERS})
+                      "contents": [], "tool_call": None, "die_after_chunks": None, "verdict": None} for p in PROVIDERS})
     log.clear()
 
 
@@ -80,6 +80,14 @@ async def chat(provider: str, request: Request):
     if response := failure(cfg):
         return response
     last = body["messages"][-1]
+    if body["messages"][0].get("content") == VERIFY_PROMPT:  # the cache's "same answer?" check
+        pair = json.loads(last["content"])
+        a, b = content_words(pair["question_a"]), content_words(pair["question_b"])
+        verdict = cfg["verdict"] or ("yes" if len(a & b) >= 0.6 * len(a | b) else "no")
+        return {"id": "mock-verify", "object": "chat.completion", "created": int(time.time()), "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": verdict}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": words(last["content"]), "completion_tokens": 1,
+                          "total_tokens": words(last["content"]) + 1}}
     message = {"role": "assistant", "content": None}
     finish = "stop"
     if body.get("tools") and cfg["tool_call"] and last["role"] == "user":

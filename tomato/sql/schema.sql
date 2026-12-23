@@ -87,6 +87,8 @@ CREATE TABLE IF NOT EXISTS eval_results (
   cost_inr NUMERIC(14,6),
   error TEXT
 );
+-- NULL for cases that are not match=json_schema. ALTER so databases created earlier gain the column.
+ALTER TABLE eval_results ADD COLUMN IF NOT EXISTS schema_valid BOOLEAN;
 CREATE TABLE IF NOT EXISTS model_scores (
   model TEXT PRIMARY KEY,
   quality REAL NOT NULL,

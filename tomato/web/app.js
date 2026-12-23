@@ -132,37 +132,57 @@ function Dashboard({themeName}) {
   </div>`;
 }
 
+/* Keys of one team with revoke: used by the super admin (Teams) and the team admin (My team). */
+function TeamKeys({id, newKey}) {
+  const [keys, load, error] = useLoad('/admin/teams/' + id + '/keys');
+  const [out, setOut] = useState(null);
+  const revoke = k => { if (window.confirm('Revoke key ' + k.prefix + '...? Requests using it will be refused.'))
+    run(() => api('/admin/keys/' + k.id, 'DELETE'), () => { notify('Key ' + k.id + ' revoked'); load(); }); };
+  return html`<${Err} error=${error}/>
+    ${newKey && html`<${Output} out=${out} clear=${() => setOut(null)}/>
+    <button class="btn primary" style=${{marginBottom: 12}} onClick=${() => run(() => api('/admin/teams/' + id + '/keys', 'POST', {}), k => { setOut({title: 'New API key', secret: k.api_key}); load(); })}><${Icon} name="plus"/>New key</button>`}
+    <${Table} rows=${keys} empty="No keys yet." cols=${[['ID', k => k.id], ['Prefix', k => html`<span class="mono">${k.prefix}</span>`], ['RPM', k => k.rpm],
+      ['Status', k => k.revoked ? html`<${Badge} tone="bad">revoked<//>` : html`<${Badge} tone="ok">active<//>`],
+      ['', k => k.revoked ? '' : html`<button class="btn sm danger" onClick=${() => revoke(k)}>Revoke</button>`]]}/>`;
+}
+
 function Teams() {
   const [teams, load, error] = useLoad('/admin/teams');
-  const [out, setOut] = useState(null), [editing, setEditing] = useState(null);
+  const [out, setOut] = useState(null), [editing, setEditing] = useState(null), [keysOf, setKeysOf] = useState(null);
   const create = e => {
     e.preventDefault(); const f = fields(e.target);
-    run(() => api('/admin/teams', 'POST', {name: f.name, budget_inr: +f.budget, routing_policy: f.policy, blocked_topics: f.topics.split(',').map(x => x.trim()).filter(Boolean)}),
+    run(() => api('/admin/teams', 'POST', {name: f.name, budget_inr: +f.budget, token_budget: f.tokens ? +f.tokens : null, routing_policy: f.policy, blocked_topics: f.topics.split(',').map(x => x.trim()).filter(Boolean)}),
       t => { setOut({title: 'Team admin token for ' + t.name, secret: t.admin_token}); load(); });
   };
-  const edit = t => setEditing({id: t.id, name: t.name, text: JSON.stringify({budget_inr: t.budget_inr, routing_policy: t.routing_policy, blocked_topics: t.blocked_topics,
+  const edit = t => setEditing({id: t.id, name: t.name, tokens: t.token_budget, text: JSON.stringify({budget_inr: t.budget_inr, routing_policy: t.routing_policy, blocked_topics: t.blocked_topics,
     cache_threshold: t.cache_threshold, cache_ttl_s: t.cache_ttl_s, routes: t.routes, shadow: t.shadow, ab: t.ab}, null, 2)});
   const savePolicy = e => {
     e.preventDefault(); const f = fields(e.target);
-    run(async () => api('/admin/teams/' + editing.id, 'PATCH', JSON.parse(f.patch)), () => { setEditing(null); load(); notify('Policy saved'); });
+    // an empty token budget field means "no token limit"
+    run(async () => api('/admin/teams/' + editing.id, 'PATCH', {...JSON.parse(f.patch), token_budget: f.tokens === '' ? null : +f.tokens}), () => { setEditing(null); load(); notify('Policy saved'); });
   };
   return html`<${Err} error=${error}/>
   <${Card} title="New team"><form class="row" onSubmit=${create}>
     <label class="field grow">Name<input name="name" placeholder="team name" required/></label>
     <label class="field">Budget INR<input name="budget" type="number" step="any" defaultValue="5000"/></label>
+    <label class="field">Token budget<input name="tokens" type="number" min="0" step="1" placeholder="no limit"/></label>
     <label class="field">Routing policy<select name="policy"><option>cheapest</option><option>fastest</option><option>best_quality</option></select></label>
     <label class="field grow">Blocked topics<input name="topics" placeholder="comma separated"/></label>
     <button class="btn primary"><${Icon} name="plus"/>Create team</button></form><//>
   <${Output} out=${out} clear=${() => setOut(null)}/>
-  <${Card} title="Teams"><${Table} rows=${teams} empty="No teams yet." cols=${[['ID', t => t.id], ['Name', t => t.name], ['Budget INR', t => n(t.budget_inr)],
+  <${Card} title="Teams"><${Table} rows=${teams} empty="No teams yet." cols=${[['ID', t => t.id], ['Name', t => t.name], ['Budget INR', t => n(t.budget_inr)], ['Token budget', t => t.token_budget ?? '-'],
     ['Policy', t => html`<${Badge}>${t.routing_policy}<//>`], ['Blocked', t => t.blocked_topics.join(', ') || '-'],
     ['Actions', t => html`<div class="actions">
       <button class="btn sm" onClick=${() => run(() => api('/admin/teams/' + t.id + '/keys', 'POST', {}), k => setOut({title: 'API key for ' + t.name, secret: k.api_key}))}>New key</button>
       <button class="btn sm" onClick=${() => run(() => api('/admin/teams/' + t.id + '/usage'), u => setOut({title: 'Usage: ' + t.name, json: JSON.stringify(u, null, 1)}))}>Usage</button>
-      <button class="btn sm" onClick=${() => run(() => api('/admin/teams/' + t.id + '/keys'), k => setOut({title: 'Keys: ' + t.name, json: JSON.stringify(k, null, 1)}))}>Keys</button>
+      <button class="btn sm" onClick=${() => setKeysOf(t)}>Keys</button>
       <button class="btn sm" onClick=${() => edit(t)}>Edit policy</button></div>`]]}/><//>
+  ${keysOf && html`<${Dialog} label="Team keys" onClose=${() => setKeysOf(null)}><div class="dialogbody">
+    <div class="cardhead"><h2>Keys: ${keysOf.name}</h2><button class="btn sm ghost" aria-label="Close" onClick=${() => setKeysOf(null)}><${Icon} name="x"/></button></div>
+    <${TeamKeys} id=${keysOf.id}/></div><//>`}
   ${editing && html`<${Dialog} label="Edit policy" onClose=${() => setEditing(null)}><form class="dialogbody" onSubmit=${savePolicy}>
-    <h2>Edit policy: ${editing.name}</h2><textarea name="patch" rows="16" defaultValue=${editing.text} aria-label="Team patch JSON" spellCheck="false"></textarea>
+    <h2>Edit policy: ${editing.name}</h2>
+    <label class="field">Token budget (this month, empty = no limit)<input name="tokens" type="number" min="0" step="1" defaultValue=${editing.tokens ?? ''}/></label><textarea name="patch" rows="16" defaultValue=${editing.text} aria-label="Team patch JSON" spellCheck="false"></textarea>
     <div class="actions"><button class="btn primary">Save</button><button type="button" class="btn" onClick=${() => setEditing(null)}>Cancel</button></div></form><//>`}`;
 }
 
@@ -194,7 +214,7 @@ function Evals() {
   const start = e => { e.preventDefault(); const f = fields(e.target); run(() => api('/admin/evals', 'POST', {dataset_id: +f.dataset, prompt_name: f.prompt, versions: f.versions.split(',').map(Number), models: f.models.split(',').map(x => x.trim())}), r => { notify('Run ' + r.id + ' queued'); load(); }); };
   return html`<${Err} error=${error}/>
   <div class="bento">
-    <${Card} title="New dataset" span=${6}><form class="row" onSubmit=${addSet}>
+    <${Card} title="New dataset" note="match: contains, exact or json_schema (with a schema)" span=${6}><form class="row" onSubmit=${addSet}>
       <label class="field grow">Name<input name="name" placeholder="name" required/></label>
       <label class="field wide">Cases (JSON)<textarea name="cases" spellCheck="false" defaultValue='[{"variables":{},"input":"...","expected":"...","match":"contains"}]'></textarea></label>
       <button class="btn primary">Save dataset</button></form>
@@ -210,7 +230,22 @@ function Evals() {
   ${(runs || []).map(r => html`<section class="card" key=${r.id}><div class="cardhead"><h2>Run ${r.id}: ${r.prompt_name}</h2><${Badge} tone=${STATUS_TONE[r.status]}>${r.status}<//></div>
     ${r.error && html`<${Err} error=${r.error}/>`}
     ${r.summary && html`<${Table} rows=${r.summary} cols=${[['Version', s => 'v' + s.version], ['Model', s => s.model], ['Accuracy', s => n(s.accuracy * 100, 0) + '%'],
-      ['Latency ms', s => n(s.avg_latency_ms, 0)], ['Cost INR', s => n(s.cost_inr, 5)], ['Errors', s => s.errors]]}/>`}</section>`)}`;
+      ['Latency ms', s => n(s.avg_latency_ms, 0)], ['Cost INR', s => n(s.cost_inr, 5)], ['Errors', s => s.errors],
+      ['Schema compliance', s => s.schema_compliance == null ? '-' : n(s.schema_compliance * 100, 0) + '% of ' + s.schema_cases]]}/>`}</section>`)}`;
+}
+
+const excerpt = v => !v ? '-' : v.length > 160 ? v.slice(0, 160) + '...' : v;
+function Shadow() {
+  const [report, , error] = useLoad('/admin/shadow/report', 5000);
+  return html`<${Err} error=${error}/>
+  <p class="muted">A share of live requests is also sent to a shadow model after the reply. Turn it on per team: Teams, Edit policy, "shadow": {"model": "...", "pct": 10}. Similarity is word overlap, 0 to 1.</p>
+  <${Card} title="Primary vs shadow"><${Table} rows=${report && report.summary} empty="No shadow samples yet." cols=${[
+    ['Primary', r => r.primary_model], ['Shadow', r => r.shadow_model], ['Samples', r => r.samples], ['Errors', r => r.errors],
+    ['Similarity', r => n(r.avg_similarity)], ['Primary ms', r => n(r.primary_latency_ms, 0)], ['Shadow ms', r => n(r.shadow_latency_ms, 0)],
+    ['Primary INR', r => n(r.primary_cost_inr, 5)], ['Shadow INR', r => n(r.shadow_cost_inr, 5)]]}/><//>
+  <${Card} title="Latest samples" note="latest 20, PII redacted"><${Table} rows=${report && report.samples} empty="No shadow samples yet." cols=${[
+    ['Request', r => html`<span class="mono">${r.request_id.slice(4, 12)}</span>`], ['Primary reply', r => excerpt(r.primary_output), 'tmpl'],
+    ['Shadow reply', r => r.error ? html`<${Badge} tone="bad">${excerpt(r.error)}<//>` : excerpt(r.shadow_output), 'tmpl'], ['Similarity', r => n(r.similarity)]]}/><//>`;
 }
 
 function Traces() {
@@ -236,8 +271,6 @@ function Traces() {
 function MyTeam({id}) {
   const [team, , error] = useLoad('/admin/teams/' + id);
   const [usage] = useLoad('/admin/teams/' + id + '/usage', 5000);
-  const [keys, loadKeys] = useLoad('/admin/teams/' + id + '/keys');
-  const [out, setOut] = useState(null);
   const used = usage && usage.budget_inr > 0 ? Math.min(100, usage.spent_inr / usage.budget_inr * 100) : 0;
   return html`<${Err} error=${error}/>
   <div class="bento">
@@ -251,11 +284,7 @@ function MyTeam({id}) {
       ${team.blocked_topics.map(t => html`<${Badge} key=${t} tone="bad"><${Icon} name="ban"/>${t}<//>`)}
       ${!team.blocked_topics.length && html`<span class="muted">No blocked topics.</span>`}</div>` : null}<//>
   </div>
-  <${Output} out=${out} clear=${() => setOut(null)}/>
-  <${Card} title="API keys"><button class="btn primary" style=${{marginBottom: 12}} onClick=${() => run(() => api('/admin/teams/' + id + '/keys', 'POST', {}), k => { setOut({title: 'New API key', secret: k.api_key}); loadKeys(); })}><${Icon} name="plus"/>New key</button>
-    <${Table} rows=${keys} empty="No keys yet." cols=${[['ID', k => k.id], ['Prefix', k => html`<span class="mono">${k.prefix}</span>`], ['RPM', k => k.rpm],
-      ['Revoked', k => k.revoked ? html`<${Badge} tone="bad">yes<//>` : ''],
-      ['', k => html`<button class="btn sm danger" onClick=${() => run(() => api('/admin/keys/' + k.id, 'DELETE'), loadKeys)}>Revoke</button>`]]}/><//>`;
+  <${Card} title="API keys"><${TeamKeys} id=${id} newKey/><//>`;
 }
 
 /* ---- shell ---- */
@@ -273,7 +302,7 @@ function Palette({commands, onClose}) {
       ${!items.length && html`<li class="empty">No results.</li>`}</ul><//>`;
 }
 
-const SUPER = {Dashboard: [Dashboard, 'layout-dashboard'], Teams: [Teams, 'users'], Prompts: [Prompts, 'file-text'], Evals: [Evals, 'flask-conical'], Traces: [Traces, 'activity']};
+const SUPER = {Dashboard: [Dashboard, 'layout-dashboard'], Teams: [Teams, 'users'], Prompts: [Prompts, 'file-text'], Evals: [Evals, 'flask-conical'], Shadow: [Shadow, 'shuffle'], Traces: [Traces, 'activity']};
 function App() {
   const [tab, setTab] = useState(''), [ok, setOk] = useState(!!token), [me, setMe] = useState(null), [loginError, setLoginError] = useState('');
   const [palette, setPalette] = useState(false), [themeName, setTheme] = useState(theme), [toast, setToast] = useState(null);
