@@ -7,12 +7,15 @@ Design choices: [docs/DECISIONS.md](docs/DECISIONS.md). Status: [docs/PROGRESS.m
 
 ## Deployment
 
-<!-- FILL: gateway URL -->
-<!-- FILL: control API / admin UI URL -->
-<!-- FILL: refund agent URL -->
-<!-- FILL: public repository URL -->
-<!-- FILL: deployment settings (ENABLE_EVAL_HOOKS, EVAL_* caps, AGENT_TOKEN, worker count) -->
-<!-- FILL: Railway end-to-end results -->
+- Gateway: https://gateway-production-126bebdb.up.railway.app (`POST /v1/chat/completions`, `GET /api/eval/providers`)
+- Control API and admin UI: https://control-production-5daa0592.up.railway.app (needs the admin token); MCP at `https://control-production-5daa0592.up.railway.app/mcp`
+- Refund agent: https://refund-agent-production.up.railway.app (`POST /chat`, needs its bearer token)
+- Tokens are shared privately, never in this repository.
+Repository: https://github.com/mayankpuvvala/tomato
+
+Settings: `ENABLE_EVAL_HOOKS=true`, `EVAL_MAX_BUDGET_INR=200`, `EVAL_MAX_RPM=600`, `EVAL_TOTAL_BUDGET_INR=2000`, gateway `WEB_CONCURRENCY=8`, `DB_POOL=8`, `REQUEST_LOG=false`; the refund agent has `AGENT_TOKEN` set.
+
+Checked on 2026-12-23 against these URLs with real Gemini and Groq: chat, streaming, tool calls, JSON schema, chaos fallback for both providers (plain and streaming), semantic cache (paraphrase hits, different question and other team miss), blocked topic, per-key RPM 429, budget 429, PII redaction in the reply and the trace, bad key 401, dashboard stats, refund agent creating a refund, an eval of two prompt versions on two models with promotion, `spend_by_team` over MCP, and the admin UI loading (page load only).
 
 One image serves every process: `TOMATO_SERVICE` picks the module (default `tomato.gateway`), and each web service
 listens on `PORT` if its own port variable is not set.
@@ -146,7 +149,7 @@ process, so with several workers one scrape sees one of them.
 Two tools, both 50 concurrent streams and 500 requests against the mock provider with 100 ms delay:
 `python scripts/loadtest.py` and [`scripts/k6.js`](scripts/k6.js) (`k6 run -e GATEWAY_URL=... -e MOCK_URL=... scripts/k6.js`; needs eval hooks on).
 
-**The target (p95 overhead < 50 ms at 50 streams) has not been met in any recorded run.**
+**The target (p95 overhead < 50 ms at 50 streams) is met in some Railway runs and missed in most; CI and laptop runs miss it.**
 
 CI run 51326690652, GitHub runner (Linux, 2 logical CPUs, real Postgres and Redis in Compose, one gateway worker, load generator and mock on the same machine):
 
@@ -157,7 +160,7 @@ CI run 51326690652, GitHub runner (Linux, 2 logical CPUs, real Postgres and Redi
 
 In the `loadtest.py` run, added time to first byte against calling the mock directly was 211 ms p50 and 844 ms p95.
 
-<!-- FILL: Railway load test numbers (hardware, worker count, requests, errors, requests/s, overhead p50/p95/p99) -->
+On Railway (Linux, 8 logical CPUs, 8 gateway workers, mock provider with 100 ms delay, 50 streams, 500 requests, 0 errors in every run), with request logging off, **overhead p95 was under 50 ms in 7 of 20 runs**; the median of the 20 p95 values was about 122 ms and the range 21-546 ms. The target is therefore **not reliably met** there. Every run: [docs/loadtest-railway.md](docs/loadtest-railway.md).
 
 Earlier run on 2026-12-23 on a Windows laptop (8 logical CPUs, one gateway process, in-memory stand-in for Redis, everything on one machine), taken before later changes to the streaming path:
 
