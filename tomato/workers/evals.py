@@ -85,8 +85,10 @@ async def next_run(pool, client):
         await pool.execute("DELETE FROM eval_results WHERE run_id=$1", run["id"])
         summary = await run_eval(pool, client, run)
         failed = all(s["errors"] == s["cases"] for s in summary)
-        await pool.execute("UPDATE eval_runs SET status=$2, summary=$3, finished_at=now() WHERE id=$1",
-                           run["id"], "failed" if failed else "done", summary)
+        reason = await pool.fetchval(
+            "SELECT error FROM eval_results WHERE run_id=$1 AND error IS NOT NULL ORDER BY id LIMIT 1", run["id"])
+        await pool.execute("UPDATE eval_runs SET status=$2, summary=$3, error=$4, finished_at=now() WHERE id=$1",
+                           run["id"], "failed" if failed else "done", summary, reason)
         # Measured quality feeds the best_quality routing policy.
         for model in run["models"]:
             rows = [s for s in summary if s["model"] == model and s["errors"] < s["cases"]]

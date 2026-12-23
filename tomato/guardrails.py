@@ -1,20 +1,38 @@
 """PII redaction, blocked topics, JSON-schema validation."""
 import json
 import re
+import unicodedata
 
 import jsonschema
 
-_DEVANAGARI = str.maketrans("०१२३४५६७८९", "0123456789")
+def normalise(text):
+    """What a reader sees: compatibility forms folded (full-width "@"), digits of any script made ASCII and
+    invisible characters dropped. Returns (normalised, index) where index[i] is the source position."""
+    if text.isascii():
+        return text, None
+    out, index = [], []
+    for position, char in enumerate(text):
+        if unicodedata.category(char) == "Cf":  # zero-width space, joiners, direction marks
+            continue
+        digit = unicodedata.decimal(char, None)
+        folded = str(digit) if digit is not None else unicodedata.normalize("NFKC", char)
+        out.append(folded)
+        index.extend([position] * len(folded))
+    return "".join(out), index
 # Bounded and anchored at the start of the local part, so long inputs cannot cause quadratic matching.
 _EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,254}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}")
 # Order matters: e-mail first, then Aadhaar (12 digits) before phone (10 digits).
 _PATTERNS = [
     ("EMAIL", _EMAIL),
+    ("EMAIL", re.compile(  # "name [at] example [dot] com"
+        r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}\s?[\[(]\s?(?i:at)\s?[\])]\s?[A-Za-z0-9-]{1,63}"
+        r"(?:\s?(?:[\[(]\s?(?i:dot)\s?[\])]|\.)\s?[A-Za-z]{2,24}){1,4}")),
+    ("PAN", re.compile(r"(?<![A-Za-z0-9])[A-Z]{5}[ -]\d{4}[ -]?[A-Z](?![A-Za-z0-9])")),
     ("PAN", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}[0-9]{4}[A-Za-z](?![A-Za-z0-9])")),
-    ("AADHAAR", re.compile(r"(?<![\d+])[2-9]\d{3}[\s.-]{0,2}\d{4}[\s.-]{0,2}\d{4}(?!\d)")),
+    ("AADHAAR", re.compile(r"(?<![\d+])[2-9]\d{3}[\s./_-]{0,2}\d{4}[\s./_-]{0,2}\d{4}(?!\d)")),
     ("PHONE", re.compile(
         # Indian mobile: ten digits starting 6-9, separated any way people type them
-        r"(?<!\w)(?<!\d\.)(?:(?:\+|00)91[\s.-]{0,2}|0)?\(?[6-9](?:\)?[\s.-]{0,2}\d){9}(?!\d)"
+        r"(?<!\d)(?<!\d\.)(?:(?:\+|00)91[\s./_-]{0,2}|0)?\(?[6-9](?:\)?[\s./_-]{0,2}\d){9}(?!\d)"
         r"|(?<!\w)\+\d{1,3}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,4}(?!\d)"   # international
         r"|(?<!\w)\(\d{3}\)\s?\d{3}[\s.-]\d{4}(?!\d)")),
 ]
@@ -27,7 +45,7 @@ def redact(text: str):
     """Returns (clean_text, number_of_replacements)."""
     if not text:
         return text, 0
-    normalised = text.translate(_DEVANAGARI)  # same length, so spans map onto the original
+    normalised, index = normalise(text)
     spans = []
     taken = bytearray(len(normalised))  # positions already claimed; keeps the whole pass linear
     for label, pattern in _PATTERNS:
@@ -40,6 +58,8 @@ def redact(text: str):
         spans.append((match.start(), match.start() + len(match.group().rstrip(" ,-")), "PHONE"))
     if not spans:
         return text, 0
+    if index is not None:  # map back onto the original text
+        spans = [(index[start], index[end - 1] + 1, label) for start, end, label in spans]
     out, last = [], 0
     for start, end, label in sorted(spans):
         if start >= last:
@@ -140,7 +160,10 @@ def blocked_topic(messages, topics):
     """First blocked topic found in any user message, else None. Keyword based (see README limits)."""
     if not topics:
         return None
-    text = " ".join(text_of(m.get("content")) for m in messages if m.get("role") == "user").lower()
+    text = " ".join(text_of(m.get("content")) for m in messages if m.get("role") == "user")
+    text = " ".join(normalise(text)[0].lower().split())
+    # "g a m b l i n g" reads as one word
+    text += " " + " ".join(m.replace(" ", "") for m in re.findall(r"(?<!\w)(?:\w ){3,}\w(?!\w)", text))
     for topic in topics:
         for term in [topic.lower(), *_TOPIC_TERMS.get(topic.lower(), [])]:
             if not term:

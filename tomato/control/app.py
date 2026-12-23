@@ -3,7 +3,9 @@ import contextlib
 import hmac
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -158,7 +160,10 @@ async def add_key(team_id: int, body: KeyIn | None = None, who=Depends(caller)):
     own(who, team_id)
     if not await app.state.pool.fetchval("SELECT 1 FROM teams WHERE id=$1", team_id):
         raise HTTPException(404, "no such team")
-    key_id, key = await db.create_key(app.state.pool, team_id, body.rpm if body else None)
+    rpm = body.rpm if body else None
+    if who is not None and rpm is not None and rpm > config.DEFAULT_RPM:
+        raise HTTPException(403, f"only the super admin can set more than {config.DEFAULT_RPM} requests per minute")
+    key_id, key = await db.create_key(app.state.pool, team_id, rpm)
     return {"id": key_id, "api_key": key}
 
 
@@ -267,7 +272,7 @@ class Case(BaseModel):
     variables: dict = {}
     input: str = ""
     expected: str = ""
-    match: str = "contains"
+    match: Literal["contains", "exact", "json_schema"] = "contains"
     schema_: dict | None = Field(None, alias="schema")
 
 
@@ -344,7 +349,7 @@ async def traces(team_id: int | None = None, request_id: str | None = None, corr
 
 
 @app.get("/admin/stats", dependencies=[Depends(require_super)])
-async def stats(hours: int = 24):
+async def stats(hours: int = Query(24, ge=1, le=8760)):
     return await queries.stats(app.state.pool, hours)
 
 

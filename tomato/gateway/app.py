@@ -475,7 +475,7 @@ async def handle(ctx, request):
             log.warning("embedding failed, cache bypassed: %s", type(exc).__name__)
         if embedding:
             await bill_embedding(ctx, embed_tokens)
-            scope_key = cache.scope(ctx.team["id"], [ctx.prompt_name, ctx.prompt_version], policy, ctx.route, body, messages)
+            scope_key = cache.scope(ctx.team["id"], [ctx.prompt_name, ctx.prompt_version], policy, ctx.route, body, messages, ctx.team["allowed_models"])
             s.metrics["cache_lookups"] += 1
             hit = await cache.lookup(s.pool, ctx.team["id"], scope_key, query, embedding, ctx.team["cache_threshold"])
             if hit:
@@ -704,7 +704,10 @@ if config.ENABLE_EVAL_HOOKS:
             body = json.loads(await request.body() or b"{}")
             rpm = None if body.get("rpm") is None else int(body["rpm"])
             budget = None if body.get("budget_inr") is None else float(body["budget_inr"])
-            topics = [str(t) for t in body.get("blocked_topics") or []]
+            topics = body.get("blocked_topics") or []
+            if (not isinstance(topics, list) or not all(isinstance(t, str) for t in topics)
+                    or (rpm is not None and rpm < 0) or (budget is not None and not 0 <= budget < 1e9)):
+                raise ValueError
         except (ValueError, TypeError, AttributeError):
             raise GatewayError(400, "invalid_request_error", "expected {rpm?, budget_inr?, blocked_topics?}")
         team, _ = await db.create_team(app.state.pool, "eval-" + uuid.uuid4().hex[:8],

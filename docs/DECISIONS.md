@@ -17,3 +17,6 @@
 | JSON schema | schema goes into the system prompt plus JSON mode; output is buffered, validated, repaired once | nothing invalid is ever streamed |
 | Agent consent | code, not the model, decides: a short plain yes, in the very next turn, to the one order whose amount was just stated | a model can be talked into calling a tool |
 | Admin access | `ADMIN_TOKEN` is super admin; each team gets a token that sees only its own team, keys, usage and traces | budgets and shadow traffic are super admin only |
+
+## Team admins manage their own guardrails (QA finding, kept)
+A team admin can change its own blocked topics and allowed models: the platform is self-service and these limit only that team's own traffic. Budgets, token budgets and shadow traffic stay super-admin only, and a team cannot create a key above the default requests-per-minute. To make guardrails platform-owned instead, add the two fields to `SUPER_FIELDS` in `tomato/control/app.py`.

@@ -91,8 +91,10 @@ The bottleneck is CPU contention in one Python process: throughput stays near 50
 ## Limitations
 
 - Cache favours precision: a freely reworded question misses.
-- Blocked topics are keyword based.
-- PII detection is pattern based; names and addresses are not detected.
+- Blocked topics are keyword based and check input only, not model output.
+- The demo refund agent has no user authentication.
+- A budget can be overshot by one request if a provider ignores `max_tokens`.
+- PII detection is pattern based (spelled-out digits are caught only in Hindi); names and addresses are not detected.
 - Token estimates are used only when a provider sends no usage (rows are marked `estimated`).
 - One rare race during a Redis rebuild can leave a single request's spend out of the live counter; the ledger is still correct.
 - Gemini list prices checked 2026-12-23; Groq prices in `tomato/config.py` were not re-verified.
