@@ -1,0 +1,613 @@
+"""Gateway data plane. Hot path: auth -> rate limit -> prompt -> blocked topics -> redact -> budget -> cache ->
+route -> provider -> settle -> respond. Traces and shadow jobs leave through a non-blocking queue."""
+import asyncio
+import json
+import logging
+import random
+import time
+import uuid
+from contextlib import asynccontextmanager
+
+import httpx
+import redis.asyncio as redis_async
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+
+from .. import cache, config, db, guardrails, prompts, routing, tracing, upstream
+from ..limits import Limits
+
+log = logging.getLogger("tomato.gateway")
+_background = set()
+
+
+class GatewayError(Exception):
+    def __init__(self, status, type_, message, code=None, headers=None):
+        super().__init__(message)
+        self.status, self.type, self.message = status, type_, message
+        self.code, self.headers = code or type_, headers or {}
+
+    def body(self):
+        return {"error": {"message": self.message, "type": self.type, "code": self.code}}
+
+
+def spawn(coro):
+    task = asyncio.create_task(coro)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    s = app.state
+    s.pool = await db.connect(size=int(config.env("DB_POOL", "20")))
+    s.redis = redis_async.from_url(config.REDIS_URL, decode_responses=True)
+    s.limits = Limits(s.redis, s.pool)
+    s.client = httpx.AsyncClient(limits=httpx.Limits(max_connections=500, max_keepalive_connections=100))
+    s.publisher = tracing.Publisher(s.redis)
+    s.publisher.start()
+    s.auth_cache = {}
+    s.metrics = {"requests": 0, "errors": 0, "cache_hits": 0, "cache_lookups": 0, "fallbacks": 0}
+    yield
+    await s.publisher.stop()
+    await s.client.aclose()
+    await s.redis.aclose()
+    await s.pool.close()
+
+
+app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
+
+
+@app.exception_handler(GatewayError)
+async def _gateway_error(_, exc):
+    return JSONResponse(exc.body(), exc.status, exc.headers)
+
+
+async def authenticate(s, request):
+    header = request.headers.get("authorization", "")
+    key = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    digest = db.hash_key(key)
+    hit = s.auth_cache.get(digest)
+    if hit and hit[0] > time.monotonic():
+        return hit[1], hit[2]
+    row = key and await s.pool.fetchrow("SELECT id, team_id, rpm FROM api_keys WHERE key_hash=$1 AND NOT revoked", digest)
+    if not row:
+        raise GatewayError(401, "invalid_api_key", "Incorrect API key provided")
+    team = dict(await s.pool.fetchrow("SELECT * FROM teams WHERE id=$1", row["team_id"]))
+    s.auth_cache[digest] = (time.monotonic() + config.AUTH_CACHE_S, dict(row), team)
+    return dict(row), team
+
+
+class Context:
+    """Everything known about one request; becomes its trace."""
+
+    def __init__(self, s, request):
+        self.s = s
+        self.id = "req_" + uuid.uuid4().hex
+        self.started = time.perf_counter()
+        self.provider_s = 0.0
+        self.team = self.key = self.model = None
+        self.messages, self.attempts = [], []
+        self.cache_state = "bypass"
+        self.fallback = False
+        self.prompt_name = self.prompt_version = None
+        self.route = request.headers.get("x-tomato-route", "default")
+        self.correlation = request.headers.get("x-correlation-id", "")[:100] or self.id
+        self.stream = False
+        self.ttft_ms = None
+        self.prompt_tokens = self.completion_tokens = self.cost = 0
+        self.output = ""
+        self.variant = None
+        self.done = False
+
+    def elapsed_ms(self):
+        return (time.perf_counter() - self.started) * 1000
+
+    def overhead_ms(self):
+        return max(0.0, self.elapsed_ms() - self.provider_s * 1000)
+
+    async def timed(self, awaitable):
+        """Time spent waiting on providers (or backoff) is not gateway overhead."""
+        start = time.perf_counter()
+        try:
+            return await awaitable
+        finally:
+            self.provider_s += time.perf_counter() - start
+
+    def headers(self):
+        out = {"x-request-id": self.id, "x-tomato-cache": self.cache_state,
+               "x-tomato-fallback": str(self.fallback).lower(), "x-tomato-overhead-ms": f"{self.overhead_ms():.1f}"}
+        if self.model:
+            out["x-tomato-provider"], out["x-tomato-model"] = self.model.provider, self.model.name
+        return out
+
+    def finish(self, status=200, error_type=None):
+        """Publish the trace exactly once. Previews are built from redacted text only."""
+        if self.done:
+            return
+        self.done = True
+        m = self.s.metrics
+        m["requests"] += 1
+        m["errors"] += status >= 500
+        m["fallbacks"] += self.fallback
+        preview = " | ".join(guardrails.redact(guardrails.text_of(x.get("content")))[0]
+                             for x in self.messages if x.get("role") in ("user", "tool"))
+        output = guardrails.redact(self.output)[0]
+        self.s.publisher.publish({
+            "request_id": self.id, "correlation_id": self.correlation,
+            "team_id": self.team and self.team["id"], "route": self.route,
+            "policy": self.team and self.team["routes"].get(self.route, self.team["routing_policy"]),
+            "provider": self.model and self.model.provider, "model": self.model and self.model.name,
+            "prompt_name": self.prompt_name, "prompt_version": self.prompt_version,
+            "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
+            "cost_inr": self.cost / 1_000_000, "latency_ms": round(self.elapsed_ms(), 1),
+            "ttft_ms": self.ttft_ms, "overhead_ms": round(self.overhead_ms(), 1),
+            "cache_hit": self.cache_state == "hit", "fallback": self.fallback, "attempts": self.attempts,
+            "status": status, "error_type": error_type, "stream": self.stream, "variant": self.variant,
+            "input_preview": preview[:500], "output_preview": output[:500], "created_at": time.time()})
+
+    async def record(self, model, usage, estimated, kind="chat", reservation=None):
+        """Settle the reservation with actual usage and write the durable ledger row."""
+        prompt_tokens, completion_tokens = usage
+        cost = model.cost_micro_inr(prompt_tokens, completion_tokens)
+        await self.s.limits.settle(self.team["id"], reservation, cost, prompt_tokens + completion_tokens)
+        await self.s.pool.execute(
+            "INSERT INTO usage_ledger (request_id, team_id, key_id, provider, model, kind, prompt_tokens, "
+            "completion_tokens, cost_micro_inr, estimated) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            self.id, self.team["id"], self.key["id"], model.provider, model.name, kind,
+            prompt_tokens, completion_tokens, cost, estimated)
+        self.prompt_tokens += prompt_tokens
+        self.completion_tokens += completion_tokens
+        self.cost += cost
+
+
+async def bill_embedding(ctx, tokens):
+    """Embedding spend counts against the INR budget; its tokens are kept out of chat token totals."""
+    cost = int(tokens * config.EMBEDDING_USD_PER_M * config.USD_INR)
+    await ctx.s.limits.settle(ctx.team["id"], "none", cost, 0)
+    await ctx.s.pool.execute(
+        "INSERT INTO usage_ledger (request_id, team_id, key_id, provider, model, kind, prompt_tokens, "
+        "completion_tokens, cost_micro_inr) VALUES ($1,$2,$3,$4,$5,'embedding',$6,0,$7)",
+        ctx.id, ctx.team["id"], ctx.key["id"], config.EMBEDDING_PROVIDER, config.EMBEDDING_MODEL, tokens, cost)
+    ctx.cost += cost
+
+
+def clean_messages(messages):
+    if not isinstance(messages, list) or not all(isinstance(m, dict) and m.get("role") for m in messages):
+        raise GatewayError(400, "invalid_request_error", "'messages' must be a list of {role, content} objects")
+    keep = ("role", "content", "name", "tool_calls", "tool_call_id")
+    return [{k: m[k] for k in keep if k in m} for m in messages]
+
+
+def estimate_tokens(messages, tools):
+    return len(json.dumps([messages, tools or []], default=str)) // 3 + 8
+
+
+def chaos_set(request):
+    if not config.ENABLE_EVAL_HOOKS:
+        return set()
+    name, _, value = request.headers.get("x-tomato-chaos", "").partition("=")
+    return {v.strip() for v in value.split(",") if v.strip()} if name.strip() == "fail-provider" else set()
+
+
+async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, kind="chat"):
+    """Returns (model, result, reservation_id, estimated_prompt_tokens). Only returns once a provider has
+    answered (for streams: sent its first chunk), so switching providers here is invisible to the client."""
+    s, deadline = ctx.s, time.monotonic() + config.REQUEST_DEADLINE_S
+    providers = config.providers()
+    estimate = estimate_tokens(body["messages"], body.get("tools"))
+    skipped, last_error, attempted = [], None, False
+
+    async def one_provider(model, attempts):
+        nonlocal last_error, attempted
+        for number in range(attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            reservation = f"{ctx.id}:{len(ctx.attempts)}"
+            out_tokens = max_tokens * (body.get("n") or 1)
+            short = await s.limits.reserve(ctx.team, reservation, model.cost_micro_inr(estimate, out_tokens),
+                                           estimate + out_tokens)
+            if short:
+                raise GatewayError(429, "budget_exceeded", f"Team budget exceeded ({short} budget)")
+            payload = upstream.shape_body(model, body, stream, max_tokens)
+            call = upstream.open_stream if stream else upstream.complete
+            began, attempted = time.perf_counter(), True
+            try:
+                result = await ctx.timed(call(s.client, providers[model.provider], payload,
+                                              min(config.UPSTREAM_TIMEOUT_S, remaining)))
+            except upstream.UpstreamError as exc:
+                await s.limits.settle(ctx.team["id"], reservation, 0, 0)
+                last_error = exc
+                ctx.attempts.append({"provider": model.provider, "model": model.name, "status": exc.status,
+                                     "error": guardrails.redact(exc.message)[0][:200],
+                                     "ms": round((time.perf_counter() - began) * 1000, 1)})
+                if exc.status in (400, 413, 422):  # the request, not the provider, is the likely problem
+                    await s.limits.breaker_release_probe(model.provider)
+                    return None
+                state = await s.limits.breaker_record(model.provider, False)
+                delay = exc.retry_after or config.BACKOFF_BASE_S * 2 ** number * (1 + random.random())
+                if (not exc.retryable or state == "open" or number + 1 >= attempts or delay > 2
+                        or time.monotonic() + delay >= deadline):
+                    return None
+                await ctx.timed(asyncio.sleep(delay))
+                continue
+            except BaseException:
+                await s.limits.settle(ctx.team["id"], reservation, 0, 0)
+                raise
+            took = round((time.perf_counter() - began) * 1000, 1)
+            ctx.attempts.append({"provider": model.provider, "model": model.name, "status": 200, "error": None, "ms": took})
+            ctx.model = model
+            ctx.fallback = any(a["status"] != 200 and a["model"] != model.name for a in ctx.attempts) or bool(skipped)
+            await s.limits.breaker_record(model.provider, True)
+            await routing.record_latency(s.redis, model.name, took)
+            return model, result, reservation, estimate
+        return None
+
+    for model in candidates:
+        if model.provider in chaos:
+            # Simulated failure for this request only: the shared breaker is not touched.
+            ctx.attempts.append({"provider": model.provider, "model": model.name, "status": 503,
+                                 "error": "chaos: provider failing", "ms": 0})
+            continue
+        state = await s.limits.breaker_allow(model.provider)
+        if state == "open":
+            skipped.append(model)
+            ctx.attempts.append({"provider": model.provider, "model": model.name, "status": 0,
+                                 "error": "circuit open", "ms": 0})
+            continue
+        outcome = await one_provider(model, 1 if state == "probe" else config.MAX_ATTEMPTS_PER_PROVIDER)
+        if outcome:
+            return outcome
+    if not attempted and skipped:  # every usable breaker is open: one last-resort try beats a certain failure
+        outcome = await one_provider(skipped[0], 1)
+        if outcome:
+            return outcome
+    if last_error and last_error.status in (400, 413, 422):
+        raise GatewayError(400, "invalid_request_error", guardrails.redact(last_error.message)[0])
+    raise GatewayError(502, "upstream_error", "All providers failed for this request")
+
+
+def usage_of(data):
+    usage = data.get("usage") or {}
+    if usage.get("prompt_tokens") is None:
+        return None
+    return usage["prompt_tokens"], usage.get("completion_tokens") or 0
+
+
+def usage_dict(prompt_tokens, completion_tokens):
+    return {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens}
+
+
+def normalise_tool_calls(calls, ids, with_index):
+    """Some providers omit ids or delta indexes, which OpenAI SDKs require."""
+    for position, call in enumerate(calls or []):
+        if with_index:
+            index = call.setdefault("index", position)
+            if (call.get("function") or {}).get("name"):
+                call["id"] = call.get("id") or ids.setdefault(index, "call_" + uuid.uuid4().hex[:24])
+                call.setdefault("type", "function")
+        else:
+            call["id"] = call.get("id") or "call_" + uuid.uuid4().hex[:24]
+            call.setdefault("type", "function")
+
+
+def completion(ctx, model_name, choices, usage):
+    return {"id": "chatcmpl-" + ctx.id[4:], "object": "chat.completion", "created": int(time.time()),
+            "model": model_name, "choices": choices, "usage": usage}
+
+
+def sse(data):
+    return f"data: {json.dumps(data)}\n\n"
+
+
+def replay_as_stream(ctx, data, include_usage):
+    """Turn a finished completion (cache hit or validated JSON) into SSE chunks."""
+    base = {"id": data["id"], "object": "chat.completion.chunk", "created": data["created"], "model": data["model"]}
+
+    async def events():
+        for choice in data["choices"]:
+            message, index = choice["message"], choice.get("index", 0)
+            delta = {"role": "assistant", "content": message.get("content")}
+            if message.get("tool_calls"):
+                delta["tool_calls"] = [{**c, "index": i} for i, c in enumerate(message["tool_calls"])]
+            yield sse({**base, "choices": [{"index": index, "delta": delta, "finish_reason": None}]})
+            yield sse({**base, "choices": [{"index": index, "delta": {}, "finish_reason": choice.get("finish_reason")}]})
+        if include_usage:
+            yield sse({**base, "choices": [], "usage": data["usage"]})
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers=ctx.headers())
+
+
+def assistant_message(raw):
+    out = {"role": "assistant", "content": raw.get("content")}
+    if raw.get("tool_calls"):
+        out["tool_calls"] = raw["tool_calls"]
+        normalise_tool_calls(out["tool_calls"], {}, with_index=False)
+    return out
+
+
+@app.post("/v1/chat/completions")
+async def chat(request: Request):
+    s = app.state
+    ctx = Context(s, request)
+    try:
+        return await handle(ctx, request)
+    except GatewayError as exc:
+        exc.headers = {**ctx.headers(), **exc.headers}
+        ctx.finish(exc.status, exc.type)
+        raise
+    except Exception:
+        log.exception("request %s failed", ctx.id)
+        ctx.finish(500, "internal_error")
+        raise GatewayError(500, "internal_error", "Internal gateway error", headers={"x-request-id": ctx.id})
+
+
+async def handle(ctx, request):
+    s = ctx.s
+    ctx.key, ctx.team = await authenticate(s, request)
+    wait = await s.limits.check_rate(ctx.key["id"], ctx.key["rpm"], ctx.id)
+    if wait:
+        raise GatewayError(429, "rate_limit_exceeded", f"Rate limit of {ctx.key['rpm']} requests per minute reached",
+                           headers={"Retry-After": str(wait)})
+    try:
+        body = await request.json()
+        assert isinstance(body, dict)
+    except Exception:
+        raise GatewayError(400, "invalid_request_error", "Request body must be a JSON object")
+    ctx.stream = bool(body.get("stream"))
+    messages = clean_messages(body.get("messages") or [])
+
+    ref = body.get("prompt")
+    if ref:
+        try:
+            version, template = await prompts.load(s.pool, ref["name"], ref.get("version"))
+            messages = prompts.render(template, ref.get("variables") or {}) + messages
+        except (KeyError, TypeError, prompts.PromptError) as exc:
+            raise GatewayError(400, "invalid_request_error", f"prompt: {exc}")
+        ctx.prompt_name, ctx.prompt_version = ref["name"], version
+    if not messages:
+        raise GatewayError(400, "invalid_request_error", "'messages' is empty")
+
+    topic = guardrails.blocked_topic(messages, ctx.team["blocked_topics"])
+    messages, redactions = guardrails.redact_messages(messages)
+    ctx.messages = messages
+    if topic:
+        raise GatewayError(400, "content_blocked", f"This request touches a blocked topic: {topic}")
+    short = await s.limits.exhausted(ctx.team)
+    if short:
+        raise GatewayError(429, "budget_exceeded", f"Team budget exceeded ({short} budget)")
+
+    body = {**body, "messages": messages}
+    max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or config.DEFAULT_MAX_TOKENS
+    include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+    policy = ctx.team["routes"].get(ctx.route, ctx.team["routing_policy"])
+    requested = body.get("model") or "auto"
+    allowed = ctx.team["allowed_models"]
+    if requested in config.MODELS and allowed and requested not in allowed:
+        raise GatewayError(400, "invalid_request_error", f"Model {requested} is not allowed for this team",
+                           code="model_not_allowed")
+    chaos = chaos_set(request)
+
+    # Semantic cache
+    query = scope_key = embedding = None
+    if ctx.team["cache_enabled"] and request.headers.get("x-tomato-cache", "").lower() != "off":
+        query = cache.eligible(body, messages, redactions)
+    if query and config.EMBEDDING_PROVIDER not in chaos:
+        try:
+            embedding, embed_tokens = await ctx.timed(upstream.embed(s.client, query, timeout=3.0))
+        except Exception as exc:
+            log.warning("embedding failed, cache bypassed: %s", type(exc).__name__)
+        if embedding:
+            await bill_embedding(ctx, embed_tokens)
+            scope_key = cache.scope(ctx.team["id"], [ctx.prompt_name, ctx.prompt_version], policy, ctx.route, body, messages)
+            s.metrics["cache_lookups"] += 1
+            hit = await cache.lookup(s.pool, ctx.team["id"], scope_key, query, embedding, ctx.team["cache_threshold"])
+            if hit:
+                s.metrics["cache_hits"] += 1
+                ctx.cache_state = "hit"
+                data = completion(ctx, hit["model"], hit["choices"], usage_dict(0, 0))
+                ctx.output = guardrails.text_of(hit["choices"][0]["message"].get("content"))
+                ctx.finish()
+                return replay_as_stream(ctx, data, include_usage) if ctx.stream else JSONResponse(data, headers=ctx.headers())
+            ctx.cache_state = "miss"
+
+    latency, quality = await routing.observed(s.redis, s.pool)
+    candidates = routing.order(policy, requested, allowed, set(config.providers()), latency, quality,
+                               estimate_tokens(messages, body.get("tools")))
+    ab = ctx.team["ab"]
+    if ab and requested not in config.MODELS:
+        ctx.variant = "b" if routing.bucket(ctx.id) < ab.get("pct", 0) else "a"
+        if ctx.variant == "b":
+            candidates.sort(key=lambda m: m.name != ab.get("model"))
+    if request.headers.get("x-tomato-no-fallback", "").lower() == "true":
+        candidates = candidates[:1]
+    if not candidates:
+        raise GatewayError(502, "upstream_error", "No provider is configured for this team")
+
+    response_format = body.get("response_format") or {}
+    structured = response_format.get("type") in ("json_schema", "json_object")
+    if ctx.stream and not structured:
+        return await stream_response(ctx, candidates, body, chaos, max_tokens, include_usage,
+                                     query, scope_key, embedding)
+
+    send, schema = body, None
+    if structured:
+        schema = (response_format.get("json_schema") or {}).get("schema")
+        instruction = "Reply with only a JSON object, no prose and no code fences."
+        if schema:
+            instruction += " It must match this JSON Schema: " + json.dumps(schema)
+        send = {**body, "messages": [{"role": "system", "content": instruction}, *messages],
+                "response_format": None if body.get("tools") else {"type": "json_object"}}
+    model, data, reservation, estimate = await call_with_fallback(ctx, candidates, send, chaos, False, max_tokens)
+    message = assistant_message(data["choices"][0]["message"])
+    usage = usage_of(data)
+    await ctx.record(model, usage or (estimate, len(message["content"] or "") // 4), usage is None, reservation=reservation)
+    total = [ctx.prompt_tokens, ctx.completion_tokens]
+
+    if structured and not message.get("tool_calls"):
+        cleaned, reason = guardrails.validate_json(message["content"], schema)
+        if reason:  # exactly one repair attempt
+            repair = {**send, "messages": [*send["messages"],
+                      {"role": "assistant", "content": guardrails.redact(message["content"] or "")[0]},
+                      {"role": "user", "content": f"That output failed validation ({guardrails.redact(reason)[0]}). "
+                                                  "Return only the corrected JSON."}]}
+            model, data, reservation, estimate = await call_with_fallback(
+                ctx, sorted(candidates, key=lambda m: m.name != model.name), repair, chaos, False, max_tokens, "repair")
+            message = assistant_message(data["choices"][0]["message"])
+            usage = usage_of(data)
+            await ctx.record(model, usage or (estimate, len(message["content"] or "") // 4), usage is None,
+                             "repair", reservation)
+            total = [ctx.prompt_tokens, ctx.completion_tokens]
+            cleaned, reason = guardrails.validate_json(message["content"], schema)
+            if reason:
+                ctx.output = message["content"] or ""
+                raise GatewayError(422, "schema_validation_failed",
+                                   f"Model output failed schema validation after one repair: {guardrails.redact(reason)[0]}")
+        message["content"] = cleaned
+
+    choices = [{"index": 0, "message": message,
+                "finish_reason": data["choices"][0].get("finish_reason") or "stop"}]
+    for extra in data["choices"][1:]:
+        choices.append({"index": extra.get("index"), "message": assistant_message(extra["message"]),
+                        "finish_reason": extra.get("finish_reason") or "stop"})
+    out = completion(ctx, model.name, choices, usage_dict(*total))
+    ctx.output = message["content"] or json.dumps(message.get("tool_calls") or "")
+    if embedding and scope_key:
+        await maybe_store(ctx, scope_key, query, embedding, model.name, choices)
+    ctx.finish()
+    maybe_shadow(ctx, body)
+    return replay_as_stream(ctx, out, include_usage) if ctx.stream else JSONResponse(out, headers=ctx.headers())
+
+
+async def maybe_store(ctx, scope_key, query, embedding, model_name, choices):
+    choice = choices[0]
+    if choice["finish_reason"] == "stop" and choice["message"].get("content") and not choice["message"].get("tool_calls"):
+        await cache.store(ctx.s.pool, ctx.team["id"], scope_key, query, embedding,
+                          {"model": model_name, "choices": choices}, ctx.team["cache_ttl_s"])
+
+
+def maybe_shadow(ctx, body):
+    shadow = ctx.team["shadow"]
+    if not shadow or random.random() * 100 >= shadow.get("pct", 0) or body.get("tools"):
+        return
+    ctx.s.publisher.publish({
+        "team_id": ctx.team["id"], "request_id": ctx.id, "shadow_model": shadow["model"],
+        "primary_model": ctx.model.name, "primary_output": guardrails.redact(ctx.output)[0],
+        "primary_latency_ms": ctx.elapsed_ms(), "primary_cost_inr": ctx.cost / 1_000_000,
+        "messages": body["messages"]}, tracing.SHADOW_STREAM)
+
+
+async def stream_response(ctx, candidates, body, chaos, max_tokens, include_usage, query, scope_key, embedding):
+    model, stream, reservation, estimate = await call_with_fallback(ctx, candidates, body, chaos, True, max_tokens)
+    ctx.ttft_ms = round(ctx.elapsed_ms(), 1)
+    text, finish, usage, settled = [], {"reason": None, "tools": False}, [None], [False]
+
+    async def settle(error=False):
+        if settled[0]:
+            return
+        settled[0] = True
+        ctx.output = "".join(text)
+        await ctx.record(model, usage[0] or (estimate, len(ctx.output) // 4), usage[0] is None, reservation=reservation)
+        if error:
+            await ctx.s.limits.breaker_record(model.provider, False)
+
+    async def events():
+        ids, base = {}, {}
+        try:
+            try:
+                source = stream.chunks().__aiter__()
+                while True:
+                    try:
+                        chunk = await ctx.timed(source.__anext__())
+                    except StopAsyncIteration:
+                        break
+                    found = usage_of(chunk) or usage_of(chunk.get("x_groq") or {})
+                    if found:
+                        usage[0] = found
+                    base = {"id": "chatcmpl-" + ctx.id[4:], "object": "chat.completion.chunk",
+                            "created": chunk.get("created") or int(time.time()), "model": model.name}
+                    choices = []
+                    for choice in chunk.get("choices") or []:
+                        delta = {k: v for k, v in (choice.get("delta") or {}).items()
+                                 if k in ("role", "content", "tool_calls", "refusal") and v is not None}
+                        normalise_tool_calls(delta.get("tool_calls"), ids, with_index=True)
+                        finish["tools"] |= bool(delta.get("tool_calls"))
+                        text.append(delta.get("content") or "")
+                        finish["reason"] = choice.get("finish_reason") or finish["reason"]
+                        choices.append({"index": choice.get("index", 0), "delta": delta,
+                                        "finish_reason": choice.get("finish_reason")})
+                    if choices:
+                        yield sse({**base, "choices": choices})
+            except (upstream.UpstreamError, ValueError) as exc:
+                await settle(error=True)
+                ctx.finish(502, "stream_interrupted")
+                yield sse({"error": {"message": "Provider failed mid-stream; the response is incomplete",
+                                     "type": "upstream_error", "code": "stream_interrupted"}})
+                return
+            await settle()
+            if embedding and scope_key and not finish["tools"]:
+                await maybe_store(ctx, scope_key, query, embedding, model.name,
+                                  [{"index": 0, "finish_reason": finish["reason"],
+                                    "message": {"role": "assistant", "content": ctx.output}}])
+            ctx.finish()
+            maybe_shadow(ctx, body)
+            if include_usage:
+                yield sse({**base, "choices": [], "usage": usage_dict(ctx.prompt_tokens, ctx.completion_tokens)})
+            yield "data: [DONE]\n\n"
+        finally:
+            # Client went away: still bill what was generated. Runs as its own task so cancellation cannot skip it.
+            async def cleanup():
+                await settle()
+                ctx.finish(499, "client_cancelled")
+                await stream.close()
+            spawn(cleanup())
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={**ctx.headers(), "cache-control": "no-cache"})
+
+
+@app.get("/v1/models")
+async def models():
+    names = [m for m in config.MODELS.values() if m.provider in config.providers()]
+    return {"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "tomato"}] +
+            [{"id": m.name, "object": "model", "owned_by": m.provider} for m in names]}
+
+
+@app.get("/healthz")
+async def healthz():
+    await app.state.redis.ping()
+    await app.state.pool.fetchval("SELECT 1")
+    states = {p: await app.state.limits.breaker_state(p) for p in config.providers()}
+    return {"ok": True, "breakers": states}
+
+
+@app.get("/metrics")
+async def metrics():
+    s = app.state
+    values = {"tomato_requests_total": s.metrics["requests"], "tomato_errors_total": s.metrics["errors"],
+              "tomato_fallbacks_total": s.metrics["fallbacks"], "tomato_cache_hits_total": s.metrics["cache_hits"],
+              "tomato_cache_lookups_total": s.metrics["cache_lookups"],
+              "tomato_trace_dropped_total": s.publisher.dropped, "tomato_trace_queue_depth": s.publisher.queue.qsize()}
+    return PlainTextResponse("".join(f"{k} {v}\n" for k, v in values.items()))
+
+
+if config.ENABLE_EVAL_HOOKS:
+    @app.get("/api/eval/providers")
+    async def eval_providers():
+        return {"providers": sorted(config.providers())}
+
+    @app.post("/api/eval/team")
+    async def eval_team(request: Request):
+        try:
+            body = json.loads(await request.body() or b"{}")
+            rpm = None if body.get("rpm") is None else int(body["rpm"])
+            budget = None if body.get("budget_inr") is None else float(body["budget_inr"])
+            topics = [str(t) for t in body.get("blocked_topics") or []]
+        except (ValueError, TypeError, AttributeError):
+            raise GatewayError(400, "invalid_request_error", "expected {rpm?, budget_inr?, blocked_topics?}")
+        team, _ = await db.create_team(app.state.pool, "eval-" + uuid.uuid4().hex[:8],
+                                       budget_inr=budget, blocked_topics=topics)
+        _, key = await db.create_key(app.state.pool, team["id"], rpm)
+        return {"api_key": key}

@@ -1,0 +1,162 @@
+"""Background jobs: eval runs and shadow traffic. Both call models only through the gateway."""
+import asyncio
+import json
+import logging
+import os
+import time
+
+import httpx
+import redis.asyncio as redis_async
+
+from .. import cache, config, db, guardrails, tracing
+from .trace import ensure_group
+
+log = logging.getLogger("tomato.evals")
+
+
+async def ask(client, body, attempts=4):
+    """One pinned, uncached call. Retries 429/5xx because free tiers throttle."""
+    headers = {"Authorization": f"Bearer {config.INTERNAL_API_KEY}",
+               "X-Tomato-No-Fallback": "true", "X-Tomato-Cache": "off"}
+    for attempt in range(attempts):
+        start = time.perf_counter()
+        response = await client.post(f"{config.GATEWAY_URL}/v1/chat/completions", json=body, headers=headers, timeout=90)
+        latency = (time.perf_counter() - start) * 1000
+        if response.status_code == 200:
+            data = response.json()
+            usage = data["usage"]
+            model = config.MODELS[body["model"]]
+            cost = model.cost_micro_inr(usage["prompt_tokens"], usage["completion_tokens"]) / 1_000_000
+            return data["choices"][0]["message"].get("content") or "", latency, cost
+        if response.status_code not in (429, 500, 502, 503) or attempt == attempts - 1:
+            raise RuntimeError(f"gateway returned {response.status_code}: {response.text[:200]}")
+        await asyncio.sleep(min(20, 2 ** (attempt + 1)))
+
+
+def grade(case, output):
+    expected, how = str(case.get("expected", "")), case.get("match", "contains")
+    if how == "exact":
+        return output.strip().casefold() == expected.strip().casefold()
+    if how == "json_schema":
+        return guardrails.validate_json(output, case.get("schema"))[1] is None
+    return expected.casefold() in output.casefold()
+
+
+async def run_eval(pool, client, run):
+    summary = []
+    for version in run["versions"]:
+        for model in run["models"]:
+            passed, latencies, cost, errors = 0, [], 0.0, 0
+            cases = run["snapshot"]["cases"]
+            for index, case in enumerate(cases):
+                body = {"model": model, "temperature": 0, "messages": [],
+                        "prompt": {"name": run["prompt_name"], "version": version, "variables": case.get("variables", {})}}
+                if case.get("input"):
+                    body["messages"] = [{"role": "user", "content": case["input"]}]
+                output = latency = spent = error = None
+                ok = False
+                try:
+                    output, latency, spent = await ask(client, body)
+                    ok = grade(case, output)
+                    latencies.append(latency)
+                    cost += spent
+                except Exception as exc:
+                    error, errors = str(exc)[:300], errors + 1
+                passed += ok
+                await pool.execute(
+                    "INSERT INTO eval_results (run_id, case_index, version, model, output, passed, latency_ms, cost_inr, error) "
+                    "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)", run["id"], index, version, model,
+                    guardrails.redact(output)[0] if output else output, ok, latency, spent, error)
+            summary.append({"version": version, "model": model, "cases": len(cases),
+                            "accuracy": passed / len(cases) if cases else 0,
+                            "avg_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
+                            "cost_inr": round(cost, 6), "errors": errors})
+    return summary
+
+
+async def next_run(pool, client):
+    await pool.execute("UPDATE eval_runs SET status='queued' WHERE status='running' AND created_at < now() - interval '30 minutes'")
+    run = await pool.fetchrow(
+        "UPDATE eval_runs SET status='running' WHERE id = (SELECT id FROM eval_runs WHERE status='queued' "
+        "ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *")
+    if not run:
+        return False
+    try:
+        await pool.execute("DELETE FROM eval_results WHERE run_id=$1", run["id"])
+        summary = await run_eval(pool, client, run)
+        failed = all(s["errors"] == s["cases"] for s in summary)
+        await pool.execute("UPDATE eval_runs SET status=$2, summary=$3, finished_at=now() WHERE id=$1",
+                           run["id"], "failed" if failed else "done", summary)
+        # Measured quality feeds the best_quality routing policy.
+        for model in run["models"]:
+            rows = [s for s in summary if s["model"] == model and s["errors"] < s["cases"]]
+            if rows:
+                await pool.execute(
+                    "INSERT INTO model_scores (model, quality) VALUES ($1,$2) "
+                    "ON CONFLICT (model) DO UPDATE SET quality=$2, updated_at=now()",
+                    model, max(s["accuracy"] for s in rows))
+    except Exception as exc:
+        log.exception("eval run %s failed", run["id"])
+        await pool.execute("UPDATE eval_runs SET status='failed', error=$2 WHERE id=$1", run["id"], str(exc)[:500])
+    return True
+
+
+async def shadow_job(pool, client, job):
+    output = latency = cost = error = similarity = None
+    try:
+        output, latency, cost = await ask(client, {"model": job["shadow_model"], "messages": job["messages"]}, attempts=2)
+        a, b = cache.content_words(job["primary_output"]), cache.content_words(output)
+        similarity = len(a & b) / len(a | b) if a | b else 1.0
+    except Exception as exc:
+        error = str(exc)[:300]
+    await pool.execute(
+        "INSERT INTO shadow_results (team_id, request_id, primary_model, shadow_model, primary_output, shadow_output, "
+        "primary_latency_ms, shadow_latency_ms, primary_cost_inr, shadow_cost_inr, similarity, error) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+        job["team_id"], job["request_id"], job["primary_model"], job["shadow_model"], job["primary_output"],
+        guardrails.redact(output)[0] if output else output, job["primary_latency_ms"], latency,
+        job["primary_cost_inr"], cost, similarity, error)
+
+
+async def shadow_loop(pool, client, redis):
+    consumer = f"shadow-{os.getpid()}"
+    ready = False
+    while True:
+        try:
+            if not ready:
+                await ensure_group(redis, tracing.SHADOW_STREAM, "shadow")
+                ready = True
+            reply = await redis.xreadgroup("shadow", consumer, {tracing.SHADOW_STREAM: ">"}, count=5, block=500)
+            if not reply:
+                await asyncio.sleep(0.3)
+                continue
+            for entry_id, fields in reply[0][1]:
+                await shadow_job(pool, client, json.loads(fields["data"]))
+                await redis.xack(tracing.SHADOW_STREAM, "shadow", entry_id)
+        except Exception as exc:
+            log.warning("shadow loop retrying: %s", type(exc).__name__)
+            ready = False
+            await asyncio.sleep(1)
+
+
+async def eval_loop(pool, client):
+    while True:
+        try:
+            if not await next_run(pool, client):
+                await asyncio.sleep(1)
+        except Exception as exc:
+            log.warning("eval loop retrying: %s", type(exc).__name__)
+            await asyncio.sleep(2)
+
+
+async def main():
+    if not config.INTERNAL_API_KEY:
+        raise SystemExit("INTERNAL_API_KEY must be set")
+    pool = await db.connect(size=5)
+    redis = redis_async.from_url(config.REDIS_URL, decode_responses=True)
+    async with httpx.AsyncClient() as client:
+        await asyncio.gather(eval_loop(pool, client), shadow_loop(pool, client, redis))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

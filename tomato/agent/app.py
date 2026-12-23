@@ -1,0 +1,75 @@
+"""Tomato refund-resolution agent. It only ever talks to the gateway."""
+import json
+import os
+import uuid
+
+from fastapi import FastAPI, HTTPException
+from openai import APIError, AsyncOpenAI
+from pydantic import BaseModel, Field
+
+from . import orders
+
+SYSTEM = """You are Tomato's refund assistant. Use the tools; never guess order data.
+For a refund request: get_order, then check_refund_eligibility, then calculate_refund_amount.
+Tell the customer the amount and ask them to confirm. Only after they reply yes, call create_refund_request.
+If the order is missing or not eligible, say why, briefly."""
+
+app = FastAPI(title="Tomato refund agent")
+db = orders.connect()
+sessions = {}
+
+
+def client():
+    return AsyncOpenAI(base_url=os.environ.get("GATEWAY_URL", "http://localhost:8000") + "/v1",
+                       api_key=os.environ["AGENT_API_KEY"], max_retries=2, timeout=60)
+
+
+class ChatIn(BaseModel):
+    session_id: str = Field(min_length=1, max_length=100)
+    message: str = Field(min_length=1, max_length=4000)
+
+
+async def run_turn(session, message, llm):
+    session["turn"] += 1
+    session["last_user"] = message
+    correlation = f"agent-{uuid.uuid4().hex[:16]}"
+    history, made = session["history"], []
+    history.append({"role": "user", "content": message})
+    for _ in range(8):
+        response = await llm.chat.completions.create(
+            model=os.environ.get("AGENT_MODEL", "auto"), temperature=0,
+            messages=[{"role": "system", "content": SYSTEM}, *history], tools=orders.SCHEMAS,
+            extra_headers={"X-Correlation-ID": correlation, "X-Tomato-Cache": "off", "X-Tomato-Route": "refund-agent"})
+        reply = response.choices[0].message
+        if not reply.tool_calls:
+            history.append({"role": "assistant", "content": reply.content or ""})
+            return {"reply": reply.content or "", "tool_calls": made, "correlation_id": correlation}
+        history.append({"role": "assistant", "content": reply.content,
+                        "tool_calls": [c.model_dump(exclude_none=True) for c in reply.tool_calls]})
+        for tool in reply.tool_calls:
+            args, result = orders.call(db, session, tool.function.name, tool.function.arguments)
+            made.append({"name": tool.function.name, "arguments": args, "result": result})
+            history.append({"role": "tool", "tool_call_id": tool.id, "content": json.dumps(result)})
+    return {"reply": "I could not finish this request. A support agent will follow up.",
+            "tool_calls": made, "correlation_id": correlation}
+
+
+@app.post("/chat")
+async def chat(body: ChatIn):
+    session = sessions.setdefault(body.session_id, {"history": [], "offers": {}, "turn": 0, "last_user": ""})
+    checkpoint = len(session["history"])
+    try:
+        return await run_turn(session, body.message, client())
+    except APIError as exc:
+        del session["history"][checkpoint:]
+        raise HTTPException(502, f"gateway error: {getattr(exc, 'status_code', None) or type(exc).__name__}")
+
+
+@app.get("/orders")
+def list_orders():
+    return [dict(r) for r in db.execute("SELECT order_id, item, amount_inr, status, delivered_on FROM orders")]
+
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True}
