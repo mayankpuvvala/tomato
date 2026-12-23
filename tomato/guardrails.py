@@ -4,6 +4,11 @@ import re
 import unicodedata
 
 import jsonschema
+import referencing
+
+# Invisible but not category Cf: the grapheme joiner and variation selectors.
+_INVISIBLE = re.compile("[\u034f\u180b-\u180d\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+
 
 def normalise(text):
     """What a reader sees: compatibility forms folded (full-width "@"), digits of any script made ASCII and
@@ -12,7 +17,7 @@ def normalise(text):
         return text, None
     out, index = [], []
     for position, char in enumerate(text):
-        if unicodedata.category(char) == "Cf":  # zero-width space, joiners, direction marks
+        if unicodedata.category(char) == "Cf" or _INVISIBLE.match(char):  # zero-width space, joiners, variation marks
             continue
         digit = unicodedata.decimal(char, None)
         folded = str(digit) if digit is not None else unicodedata.normalize("NFKC", char)
@@ -165,13 +170,30 @@ def blocked_topic(messages, topics):
     # "g a m b l i n g" reads as one word
     text += " " + " ".join(m.replace(" ", "") for m in re.findall(r"(?<!\w)(?:\w ){3,}\w(?!\w)", text))
     for topic in topics:
-        for term in [topic.lower(), *_TOPIC_TERMS.get(topic.lower(), [])]:
+        name = " ".join(normalise(topic)[0].lower().split())
+        for term in [name, *_TOPIC_TERMS.get(name, [])]:
             if not term:
                 continue
             boundary = r"(?<!\w)" + re.escape(term) + r"(?:s|es|ing|ed)?(?!\w)"
             if re.search(boundary, text):
                 return topic
     return None
+
+
+def _uses_regex(node):
+    """True if any object in the schema could act as a regex keyword. Every branch is walked, because a $ref can
+    point anywhere (into "default", "const" or a "properties" map). A property named "pattern" has an object, not a
+    string, and a "patternProperties" key made only of letters is a harmless literal."""
+    if isinstance(node, list):
+        return any(_uses_regex(item) for item in node)
+    if not isinstance(node, dict):
+        return False
+    if isinstance(node.get("pattern"), str):
+        return True
+    regexes = node.get("patternProperties")
+    if isinstance(regexes, dict) and not all(re.fullmatch(r"\$?[A-Za-z_]+", str(key)) for key in regexes):
+        return True
+    return any(_uses_regex(value) for value in node.values())
 
 
 def validate_json(text, schema):
@@ -185,12 +207,20 @@ def validate_json(text, schema):
     except ValueError as exc:
         return None, f"not valid JSON: {exc}"
     if schema:
+        # The schema comes from the caller: a regex can stall the event loop, and a remote $ref would be fetched
+        # (internal URLs, local files) unless the registry is empty.
+        if _uses_regex(schema):
+            return None, "invalid schema: pattern and patternProperties are not supported"
         try:
-            jsonschema.validate(value, schema)
+            validator = jsonschema.validators.validator_for(schema)
+            validator.check_schema(schema)
+            validator(schema, registry=referencing.Registry()).validate(value)
         except jsonschema.ValidationError as exc:
             return None, f"{'/'.join(map(str, exc.absolute_path)) or '<root>'}: {exc.message}"[:300]
         except jsonschema.SchemaError as exc:
             return None, f"invalid schema: {exc.message}"[:300]
+        except Exception:  # unresolvable or endlessly recursive $ref
+            return None, "invalid schema: unresolvable $ref (only references inside the schema are supported)"
     elif not isinstance(value, dict):
         return None, "expected a JSON object"
     return body, None

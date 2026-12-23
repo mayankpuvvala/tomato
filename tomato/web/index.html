@@ -1,127 +1,19 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'self'; img-src 'self' data:">
 <title>Tomato AI Platform</title>
-<style>
-:root{--bg:#faf8f6;--fg:#1c1a19;--mute:#6f6862;--card:#fff;--line:#e6e0da;--accent:#c8372d}
-@media (prefers-color-scheme:dark){:root{--bg:#141212;--fg:#eee9e5;--mute:#a49b94;--card:#1d1a19;--line:#332e2b;--accent:#ff6b5e}}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}
-header{display:flex;gap:16px;align-items:center;padding:12px 24px;border-bottom:1px solid var(--line);flex-wrap:wrap}
-h1{font-size:16px;margin:0;color:var(--accent)} h2{font-size:14px;margin:20px 0 8px}
-nav button{background:none;border:0;color:var(--mute);padding:6px 10px;cursor:pointer;font:inherit}
-nav button.on{color:var(--fg);border-bottom:2px solid var(--accent)}
-main{padding:16px 24px;max-width:1200px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px}
-.card b{display:block;font-size:22px} .card span{color:var(--mute)}
-.scroll{overflow-x:auto} table{border-collapse:collapse;width:100%;background:var(--card)}
-td,th{border:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top} th{color:var(--mute);font-weight:500}
-input,select,textarea,button.act{font:inherit;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px}
-button.act{cursor:pointer;border-color:var(--accent)} textarea{width:100%;box-sizing:border-box;min-height:90px;font-family:ui-monospace,monospace}
-form{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
-.bar{height:8px;background:var(--accent);border-radius:4px} .err{color:var(--accent)}
-pre{background:var(--card);border:1px solid var(--line);padding:10px;overflow:auto;border-radius:8px}
-</style></head><body><div id="root"></div>
-<script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
-<script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
-<script src="https://unpkg.com/htm@3.1.1/dist/htm.js"></script>
-<script>
-const html = htm.bind(React.createElement), {useState, useEffect, useCallback} = React;
-let token = sessionStorage.getItem('t') || '';
-async function api(path, method='GET', body){
-  const r = await fetch(path,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
-  const data = await r.json().catch(()=>({}));
-  if(!r.ok) throw new Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail||r.status));
-  return data;
-}
-function useLoad(path, every){
-  const [data,set]=useState(null),[error,setError]=useState('');
-  const load=useCallback(()=>api(path).then(d=>{set(d);setError('')}).catch(e=>setError(e.message)),[path]);
-  useEffect(()=>{load(); if(every){const i=setInterval(load,every);return ()=>clearInterval(i)}},[load]);
-  return [data,load,error];
-}
-const n=(v,d=2)=>v==null?'-':Number(v).toFixed(d);
-const Table=({rows,cols})=>html`<div class="scroll"><table><thead><tr>${cols.map(c=>html`<th key=${c[0]}>${c[0]}</th>`)}</tr></thead>
-<tbody>${(rows||[]).map((r,i)=>html`<tr key=${i}>${cols.map(c=>html`<td key=${c[0]}>${c[1](r)}</td>`)}</tr>`)}</tbody></table></div>`;
-const run=(fn,done)=>fn().then(done).catch(e=>alert(e.message));
-const fields=f=>Object.fromEntries(new FormData(f));
-
-function Dashboard(){
-  const [s,,error]=useLoad('/admin/stats?hours=24',5000);
-  if(!s) return html`<p class="err">${error||'Loading...'}</p>`;
-  const top=Math.max(1e-9,...s.spend_by_team.map(t=>t.cost_inr));
-  return html`<div class="cards">${[['Requests (24h)',s.requests],['p50 latency ms',n(s.p50_ms,0)],['p95 latency ms',n(s.p95_ms,0)],
-    ['Error rate',n(s.error_rate*100,1)+'%'],['Cache hit rate',n(s.cache_hit_rate*100,1)+'%'],['Fallbacks',s.fallbacks]]
-    .map(([k,v])=>html`<div class="card" key=${k}><span>${k}</span><b>${v}</b></div>`)}</div>
-  <h2>Spend by team</h2>${s.spend_by_team.length?html`<${Table} rows=${s.spend_by_team} cols=${[['Team',r=>r.team],['INR',r=>n(r.cost_inr,4)],
-    ['',r=>html`<div class="bar" style=${{width:200*r.cost_inr/top}}></div>`]]}/>`:html`<p>No spend yet.</p>`}
-  <h2>Provider failures</h2><pre>${JSON.stringify(s.provider_failures,null,1)}</pre>
-  ${s.ab.length?html`<h2>A/B routing</h2><${Table} rows=${s.ab} cols=${[['Variant',r=>r.variant],['Model',r=>r.model],['Requests',r=>r.requests],['Latency ms',r=>n(r.avg_latency_ms,0)],['Avg INR',r=>n(r.avg_cost_inr,5)],['Errors',r=>n(r.error_rate*100,1)+'%']]}/>`:null}`;
-}
-function Teams(){
-  const [teams,load,error]=useLoad('/admin/teams');
-  const [out,setOut]=useState('');
-  const create=e=>{e.preventDefault();const f=fields(e.target);
-    run(()=>api('/admin/teams','POST',{name:f.name,budget_inr:+f.budget,routing_policy:f.policy,blocked_topics:f.topics.split(',').map(x=>x.trim()).filter(Boolean)}),
-    t=>{setOut('Team admin token (shown once): '+t.admin_token);load()})};
-  const edit=t=>{const v=prompt('Patch team (JSON)',JSON.stringify({budget_inr:t.budget_inr,routing_policy:t.routing_policy,blocked_topics:t.blocked_topics,cache_threshold:t.cache_threshold,cache_ttl_s:t.cache_ttl_s,routes:t.routes,shadow:t.shadow,ab:t.ab}));
-    if(v) run(()=>api('/admin/teams/'+t.id,'PATCH',JSON.parse(v)),load)};
-  return html`<form onSubmit=${create}><input name="name" placeholder="team name" required/><input name="budget" type="number" step="any" defaultValue="5000" title="budget INR"/>
-   <select name="policy"><option>cheapest</option><option>fastest</option><option>best_quality</option></select><input name="topics" placeholder="blocked topics, comma separated"/><button class="act">Create team</button></form>
-  ${out&&html`<pre>${out}</pre>`}<p class="err">${error}</p>
-  <${Table} rows=${teams} cols=${[['ID',t=>t.id],['Name',t=>t.name],['Budget INR',t=>n(t.budget_inr)],['Policy',t=>t.routing_policy],['Blocked',t=>t.blocked_topics.join(', ')],
-   ['Actions',t=>html`<button class="act" onClick=${()=>run(()=>api('/admin/teams/'+t.id+'/keys','POST',{}),k=>setOut('API key (shown once): '+k.api_key))}>New key</button>${' '}
-    <button class="act" onClick=${()=>run(()=>api('/admin/teams/'+t.id+'/usage'),u=>setOut(JSON.stringify(u,null,1)))}>Usage</button>${' '}
-    <button class="act" onClick=${()=>run(()=>api('/admin/teams/'+t.id+'/keys'),k=>setOut(JSON.stringify(k,null,1)))}>Keys</button>${' '}
-    <button class="act" onClick=${()=>edit(t)}>Edit policy</button>`]]}/>`;
-}
-function Prompts(){
-  const [list,load,error]=useLoad('/admin/prompts');
-  const save=e=>{e.preventDefault();const f=fields(e.target),messages=[{role:'system',content:f.content}];
-    const exists=(list||[]).some(p=>p.name===f.name);
-    run(()=>api(exists?'/admin/prompts/'+f.name+'/versions':'/admin/prompts','POST',exists?{messages}:{name:f.name,messages}),load)};
-  return html`<form onSubmit=${save}><input name="name" placeholder="prompt name" required/><textarea name="content" placeholder="template with {{variables}}" required></textarea><button class="act">Save new version</button></form>
-  <p class="err">${error}</p>${(list||[]).map(p=>html`<div key=${p.name}><h2>${p.name} (production v${p.production_version})</h2>
-   <${Table} rows=${p.versions} cols=${[['Version',v=>v.version],['Template',v=>v.messages.map(m=>m.content).join('\n')],
-    ['',v=>v.version===p.production_version?'live':html`<button class="act" onClick=${()=>run(()=>api('/admin/prompts/'+p.name+'/promote','POST',{version:v.version}),load)}>Promote</button>`]]}/></div>`)}`;
-}
-function Evals(){
-  const [runs,load,error]=useLoad('/admin/evals',4000);
-  const [sets,loadSets]=useLoad('/admin/datasets');
-  const addSet=e=>{e.preventDefault();const f=fields(e.target);run(()=>api('/admin/datasets','POST',{name:f.name,cases:JSON.parse(f.cases)}),loadSets)};
-  const start=e=>{e.preventDefault();const f=fields(e.target);run(()=>api('/admin/evals','POST',{dataset_id:+f.dataset,prompt_name:f.prompt,versions:f.versions.split(',').map(Number),models:f.models.split(',').map(x=>x.trim())}),load)};
-  return html`<h2>New dataset</h2><form onSubmit=${addSet}><input name="name" placeholder="name" required/><textarea name="cases" defaultValue='[{"variables":{},"input":"...","expected":"...","match":"contains"}]'></textarea><button class="act">Save dataset</button></form>
-  <p>${(sets||[]).map(d=>d.id+': '+d.name+' ('+d.cases+' cases)').join(' | ')}</p>
-  <h2>New run</h2><form onSubmit=${start}><input name="dataset" type="number" placeholder="dataset id" required/><input name="prompt" placeholder="prompt name" required/>
-   <input name="versions" defaultValue="1,2"/><input name="models" size="50" defaultValue="gemini-3.1-flash-lite,openai/gpt-oss-20b"/><button class="act">Run</button></form><p class="err">${error}</p>
-  ${(runs||[]).map(r=>html`<div key=${r.id}><h2>Run ${r.id}: ${r.prompt_name}, ${r.status}</h2>${r.summary&&html`<${Table} rows=${r.summary} cols=${[['Version',s=>'v'+s.version],['Model',s=>s.model],['Accuracy',s=>n(s.accuracy*100,0)+'%'],['Latency ms',s=>n(s.avg_latency_ms,0)],['Cost INR',s=>n(s.cost_inr,5)],['Errors',s=>s.errors]]}/>`}</div>`)}`;
-}
-function Traces(){
-  const [rows,load,error]=useLoad('/admin/traces?limit=100',5000);
-  const [sel,setSel]=useState(null);
-  return html`<p class="err">${error}</p>${sel&&html`<pre>${JSON.stringify(sel,null,2)}</pre>`}
-  <${Table} rows=${rows} cols=${[['Request',t=>html`<button class="act" onClick=${()=>setSel(t)}>${t.request_id.slice(4,12)}</button>`],['Team',t=>t.team_id],['Model',t=>t.model||'-'],['Status',t=>t.status],
-   ['Latency ms',t=>n(t.latency_ms,0)],['Tokens',t=>t.prompt_tokens+'/'+t.completion_tokens],['INR',t=>n(t.cost_inr,5)],['Cache',t=>t.cache_hit?'hit':''],['Fallback',t=>t.fallback?'yes':''],['Correlation',t=>t.correlation_id.slice(0,14)]]}/>`;
-}
-function MyTeam({id}){
-  const [team,load,error]=useLoad('/admin/teams/'+id);
-  const [usage]=useLoad('/admin/teams/'+id+'/usage',5000);
-  const [keys,loadKeys]=useLoad('/admin/teams/'+id+'/keys');
-  const [out,setOut]=useState('');
-  return html`<p class="err">${error}</p><h2>${team&&team.name}</h2><pre>${JSON.stringify({usage,policy:team&&team.routing_policy,blocked_topics:team&&team.blocked_topics},null,1)}</pre>
-  <button class="act" onClick=${()=>run(()=>api('/admin/teams/'+id+'/keys','POST',{}),k=>{setOut('API key (shown once): '+k.api_key);loadKeys()})}>New key</button>
-  ${out&&html`<pre>${out}</pre>`}<${Table} rows=${keys} cols=${[['ID',k=>k.id],['Prefix',k=>k.prefix],['RPM',k=>k.rpm],['Revoked',k=>k.revoked?'yes':''],
-   ['',k=>html`<button class="act" onClick=${()=>run(()=>api('/admin/keys/'+k.id,'DELETE'),loadKeys)}>Revoke</button>`]]}/>`;
-}
-const SUPER={Dashboard,Teams,Prompts,Evals,Traces};
-function App(){
-  const [tab,setTab]=useState(''),[ok,setOk]=useState(!!token),[me,setMe]=useState(null);
-  useEffect(()=>{if(ok) api('/admin/me').then(setMe).catch(e=>{alert(e.message);sessionStorage.clear();setOk(false)})},[ok]);
-  if(!ok) return html`<main><form onSubmit=${e=>{e.preventDefault();token=fields(e.target).t.trim();sessionStorage.setItem('t',token);setOk(true)}}><input name="t" type="password" placeholder="admin token" size="50" required/><button class="act">Sign in</button></form></main>`;
-  if(!me) return html`<main>Loading...</main>`;
-  const TABS=me.role==='super_admin'?SUPER:{'My team':()=>html`<${MyTeam} id=${me.team_id}/>`,Traces};
-  const current=TABS[tab]?tab:Object.keys(TABS)[0], View=TABS[current];
-  return html`<header><h1>Tomato AI Platform</h1><nav>${Object.keys(TABS).map(t=>html`<button key=${t} class=${t===current?'on':''} onClick=${()=>setTab(t)}>${t}</button>`)}</nav>
-   <button class="act" onClick=${()=>{token='';sessionStorage.clear();setOk(false)}}>Sign out</button></header><main><${View} key=${current}/></main>`;
-}
-ReactDOM.createRoot(document.getElementById('root')).render(html`<${App}/>`);
-</script></body></html>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/vendor/uPlot.min.css">
+<link rel="stylesheet" href="/static/theme.css">
+<link rel="stylesheet" href="/static/app.css">
+</head><body>
+<div id="root"></div>
+<script src="/static/vendor/react.production.min.js"></script>
+<script src="/static/vendor/react-dom.production.min.js"></script>
+<script src="/static/vendor/htm.js"></script>
+<script src="/static/vendor/uPlot.iife.min.js"></script>
+<script src="/static/vendor/command-score.js"></script>
+<script src="/static/vendor/icons.js"></script>
+<script src="/static/app.js"></script>
+</body></html>

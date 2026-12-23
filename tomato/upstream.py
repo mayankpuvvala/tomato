@@ -1,5 +1,6 @@
 """Calls to providers. Gemini and Groq both expose the OpenAI wire format, so one adapter serves both;
 per-provider differences live in shape_body()."""
+import asyncio
 import itertools
 import json
 
@@ -13,9 +14,10 @@ PASSTHROUGH = ("messages", "tools", "tool_choice", "temperature", "top_p", "stop
 
 
 class UpstreamError(Exception):
-    def __init__(self, status, message, retry_after=None):
+    def __init__(self, status, message, retry_after=None, billable=False):
         super().__init__(message)
         self.status, self.message, self.retry_after = status, message, retry_after
+        self.billable = billable  # we gave up waiting: the provider may still have done (and charged) the work
 
     @property
     def retryable(self):
@@ -74,7 +76,8 @@ def _error(response, raw):
 
 def _transport(exc):
     if isinstance(exc, httpx.TimeoutException):
-        return UpstreamError(408, "upstream timeout")
+        sent = not isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
+        return UpstreamError(408, "upstream timeout", billable=sent)
     return UpstreamError(503, f"upstream connection error: {type(exc).__name__}")
 
 
@@ -114,17 +117,30 @@ class Stream:
 
     def __init__(self, response, lines, first):
         self.response, self._lines, self.first = response, lines, first
+        self._done = False
 
     async def chunks(self):
         yield self.first
         try:
             async for chunk in _sse(self._lines):
                 yield chunk
+            self._done = True
         except httpx.HTTPError as exc:
             raise _transport(exc) from exc
 
     async def close(self):
+        if self._done:
+            # Read the end of the response after [DONE]; otherwise the connection is closed instead of
+            # going back to the pool, and every stream pays for a new TCP (and TLS) handshake.
+            try:
+                await asyncio.wait_for(self._drain(), 0.5)
+            except Exception:
+                pass
         await self.response.aclose()
+
+    async def _drain(self):
+        async for _ in self._lines:
+            pass
 
 
 async def _sse(lines):
@@ -168,8 +184,8 @@ async def open_stream(client, provider, payload, timeout):
         raise
 
 
-async def embed(client, text, timeout=5.0):
-    provider = config.providers().get(config.EMBEDDING_PROVIDER)
+async def embed(client, text, timeout=5.0, providers=None):
+    provider = (providers or config.providers()).get(config.EMBEDDING_PROVIDER)
     if not provider:
         return None, 0
     payload = {"model": config.EMBEDDING_MODEL, "input": text, "dimensions": config.EMBEDDING_DIM}
