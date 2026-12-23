@@ -15,7 +15,9 @@ _PERSONAL = re.compile(
     # about a named person: "the parcel for Ravi Kumar", "Ravi Kumar's order"
     r"|\b(?:order|parcel|package|delivery|booking|account|refund|ticket|payment)s?\s+(?:for|of|to)\s+"
     r"(?-i:[A-Z][a-z]+\s[A-Z][a-z]+)"
-    r"|(?-i:\b[A-Z][a-z]+\s[A-Z][a-z]+)(?:'s|\u2019s)\s+(?:order|parcel|package|delivery|booking|account|refund|ticket)"
+    # a sentence opener is not a first name: "Explain Tomato's refund policy" is about the company
+    r"|(?-i:\b(?!(?:Explain|Describe|Tell|Show|Give|Share|Summari[sz]e|What|How|Is|Are|Does|Do|Can|About|Please|The)\b)"
+    r"[A-Z][a-z]+\s[A-Z][a-z]+)(?:'s|\u2019s)\s+(?:order|parcel|package|delivery|booking|account|refund|ticket)"
     r"|\b(?:did|have|am|was) i\b"
     r"|\b(?:my|our)\s+(?:\w+\s+)?(?:order|account|refund|payment|balance|bill|delivery|subscription|wallet|address|booking|ticket|card|name)s?\b"
     r"|\bi\s+(?:ordered|paid|received|bought|was charged)\b"
