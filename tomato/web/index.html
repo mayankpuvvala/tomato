@@ -92,7 +92,7 @@ function Evals(){
   return html`<h2>New dataset</h2><form onSubmit=${addSet}><input name="name" placeholder="name" required/><textarea name="cases" defaultValue='[{"variables":{},"input":"...","expected":"...","match":"contains"}]'></textarea><button class="act">Save dataset</button></form>
   <p>${(sets||[]).map(d=>d.id+': '+d.name+' ('+d.cases+' cases)').join(' | ')}</p>
   <h2>New run</h2><form onSubmit=${start}><input name="dataset" type="number" placeholder="dataset id" required/><input name="prompt" placeholder="prompt name" required/>
-   <input name="versions" defaultValue="1,2"/><input name="models" size="50" defaultValue="gemini-2.5-flash-lite,openai/gpt-oss-20b"/><button class="act">Run</button></form><p class="err">${error}</p>
+   <input name="versions" defaultValue="1,2"/><input name="models" size="50" defaultValue="gemini-3.1-flash-lite,openai/gpt-oss-20b"/><button class="act">Run</button></form><p class="err">${error}</p>
   ${(runs||[]).map(r=>html`<div key=${r.id}><h2>Run ${r.id}: ${r.prompt_name}, ${r.status}</h2>${r.summary&&html`<${Table} rows=${r.summary} cols=${[['Version',s=>'v'+s.version],['Model',s=>s.model],['Accuracy',s=>n(s.accuracy*100,0)+'%'],['Latency ms',s=>n(s.avg_latency_ms,0)],['Cost INR',s=>n(s.cost_inr,5)],['Errors',s=>s.errors]]}/>`}</div>`)}`;
 }
 function Traces(){

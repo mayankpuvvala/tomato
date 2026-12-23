@@ -6,11 +6,11 @@ import uuid
 import httpx
 import openai
 
-GEMINI = "gemini-2.5-flash-lite"
+GEMINI = "gemini-3.1-flash-lite"
 GROQ = "openai/gpt-oss-20b"
 MODEL_OF = {"gemini": GEMINI, "groq": GROQ}
 OTHER = {"gemini": "groq", "groq": "gemini"}
-ALL_MODELS = {GEMINI, "gemini-2.5-flash", GROQ, "openai/gpt-oss-120b"}
+ALL_MODELS = {GEMINI, "gemini-3.5-flash-lite", GROQ, "openai/gpt-oss-120b"}
 NO_CACHE = {"X-Tomato-Cache": "off"}
 
 CB_THRESHOLD = 3

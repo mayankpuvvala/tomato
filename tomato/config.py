@@ -55,9 +55,10 @@ class Model:
         return int(round(usd_micro * USD_INR))
 
 
+# List prices checked 2026-12-23 (ai.google.dev/gemini-api/docs/pricing). Groq prices: set from memory, not re-verified.
 MODELS = {m.name: m for m in [
-    Model("gemini-2.5-flash-lite", "gemini", 0.10, 0.40, 700, 0.70, (("reasoning_effort", "none"),)),
-    Model("gemini-2.5-flash", "gemini", 0.30, 2.50, 1100, 0.85, (("reasoning_effort", "none"),)),
+    Model("gemini-3.1-flash-lite", "gemini", 0.25, 1.50, 700, 0.70, (("reasoning_effort", "none"),)),
+    Model("gemini-3.5-flash-lite", "gemini", 0.30, 2.50, 1100, 0.85, (("reasoning_effort", "none"),)),
     Model("openai/gpt-oss-20b", "groq", 0.075, 0.30, 500, 0.72, (("reasoning_effort", "low"),)),
     Model("openai/gpt-oss-120b", "groq", 0.15, 0.60, 900, 0.88, (("reasoning_effort", "low"),)),
 ]}

@@ -20,7 +20,7 @@ def test_eval_endpoints_are_404(locked):
     assert "api_key" not in response.text
 
 
-@pytest.mark.parametrize("provider,model", [("gemini", "gemini-2.5-flash-lite"),
+@pytest.mark.parametrize("provider,model", [("gemini", "gemini-3.1-flash-lite"),
                                             ("groq", "openai/gpt-oss-20b")])
 def test_chaos_header_is_ignored(locked, provider, model):
     key = make_team(locked)["api_key"]
