@@ -32,7 +32,7 @@ Mock embeddings: hashed bag of content words (same words => similarity 1.0).
 - Response headers: `x-request-id`, `x-tomato-provider`, `x-tomato-model`, `x-tomato-cache` (`hit|miss|bypass`), `x-tomato-fallback` (`true|false`), `x-tomato-overhead-ms`.
 - Errors: `{"error": {"message", "type", "code"}}`. 401 `invalid_api_key`; 429 `rate_limit_exceeded` (+`Retry-After`); 429 `budget_exceeded`; 400 `content_blocked`; 400 `invalid_request_error`; 422 `schema_validation_failed`; 502 `upstream_error` when all providers fail.
 - Streaming: SSE `data: {chunk}` ... `data: [DONE]`. A `usage` chunk only when `stream_options.include_usage`. If the provider dies after the first chunk: one `data: {"error": ...}` event, no `[DONE]`, no switch of provider.
-- Models: `gemini-2.5-flash-lite`, `gemini-2.5-flash` (provider `gemini`), `openai/gpt-oss-20b`, `openai/gpt-oss-120b` (provider `groq`). Anything else, e.g. `auto`, routes by policy.
+- Models: `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite` (provider `gemini`), `openai/gpt-oss-20b`, `openai/gpt-oss-120b` (provider `groq`). Anything else, e.g. `auto`, routes by policy.
 - PII placeholders: `[PHONE_REDACTED]`, `[EMAIL_REDACTED]`, `[AADHAAR_REDACTED]`, `[PAN_REDACTED]`.
 - Cache eligibility: no tools, no `response_format`, one user turn, temperature <= 0.3 or unset, no PII, no digits, not about "my order/account/refund/payment", not time-sensitive.
 - `GET /api/eval/providers`, `POST /api/eval/team` (only with `ENABLE_EVAL_HOOKS=true`, else 404 and chaos ignored).

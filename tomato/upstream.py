@@ -30,14 +30,32 @@ def shape_body(model, body, stream, max_tokens):
     if model.provider == "gemini":
         for unsupported in ("presence_penalty", "frequency_penalty", "seed", "parallel_tool_calls"):
             out.pop(unsupported, None)
+    out["messages"] = [_tool_history(m, model.provider) for m in out["messages"]]
     if stream:
         out["stream"] = True
         out["stream_options"] = {"include_usage": True}
     return out
 
 
-def _headers(provider):
-    return {"Authorization": f"Bearer {provider.keys[next(_rotation) % len(provider.keys)]}"}
+# Problems of one key (bad, out of credit, no access to the model, throttled), not of the provider.
+KEY_ERRORS = (401, 402, 403, 404, 429)
+
+
+def _key_order(provider):
+    start = next(_rotation) % len(provider.keys)
+    return provider.keys[start:] + provider.keys[:start]
+
+
+async def _send(client, provider, path, payload, timeout, stream=False):
+    """POSTs with each key in turn while the failure is specific to the key."""
+    keys = _key_order(provider)
+    for position, key in enumerate(keys):
+        request = client.build_request("POST", provider.base_url + path, json=payload,
+                                       headers={"Authorization": f"Bearer {key}"}, timeout=timeout)
+        response = await client.send(request, stream=stream)
+        if response.status_code not in KEY_ERRORS or position == len(keys) - 1:
+            return response
+        await response.aclose()
 
 
 def _error(response, raw):
@@ -62,8 +80,7 @@ def _transport(exc):
 
 async def complete(client, provider, payload, timeout):
     try:
-        response = await client.post(provider.base_url + "/chat/completions", json=payload,
-                                     headers=_headers(provider), timeout=timeout)
+        response = await _send(client, provider, "/chat/completions", payload, timeout)
     except httpx.HTTPError as exc:
         raise _transport(exc) from exc
     if response.status_code != 200:
@@ -74,6 +91,22 @@ async def complete(client, provider, payload, timeout):
     except Exception as exc:
         raise UpstreamError(502, "malformed upstream response") from exc
     return data
+
+
+def _tool_history(message, provider):
+    """Gemini 3 wants its thought signature back with each earlier tool call; other providers reject the field.
+    A history that started on another provider has none, so Gemini's documented placeholder is sent."""
+    if not message.get("tool_calls"):
+        return message
+    calls = []
+    for call in message["tool_calls"]:
+        call = dict(call)
+        if provider == "gemini":
+            call.setdefault("extra_content", {"google": {"thought_signature": "skip_thought_signature_validator"}})
+        else:
+            call.pop("extra_content", None)
+        calls.append(call)
+    return {**message, "tool_calls": calls}
 
 
 class Stream:
@@ -111,10 +144,8 @@ async def _sse(lines):
 
 async def open_stream(client, provider, payload, timeout):
     """Fails here (so the caller can still fall back) unless a first chunk is received."""
-    request = client.build_request("POST", provider.base_url + "/chat/completions", json=payload,
-                                   headers=_headers(provider), timeout=timeout)
     try:
-        response = await client.send(request, stream=True)
+        response = await _send(client, provider, "/chat/completions", payload, timeout, stream=True)
     except httpx.HTTPError as exc:
         raise _transport(exc) from exc
     try:
@@ -142,8 +173,7 @@ async def embed(client, text, timeout=5.0):
     if not provider:
         return None, 0
     payload = {"model": config.EMBEDDING_MODEL, "input": text, "dimensions": config.EMBEDDING_DIM}
-    response = await client.post(provider.base_url + "/embeddings", json=payload,
-                                 headers=_headers(provider), timeout=timeout)
+    response = await _send(client, provider, "/embeddings", payload, timeout)
     response.raise_for_status()
     data = response.json()
     tokens = (data.get("usage") or {}).get("prompt_tokens") or max(1, len(text) // 4)

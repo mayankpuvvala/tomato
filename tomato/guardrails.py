@@ -56,6 +56,9 @@ def redact_value(value):
     if isinstance(value, dict):
         out, total = {}, 0
         for key, item in value.items():
+            if key == "extra_content":  # opaque provider signature; rewriting it breaks the tool round trip
+                out[key] = item
+                continue
             out[key], n = redact_value(item)
             total += n
         return out, total
