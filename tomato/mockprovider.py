@@ -136,4 +136,4 @@ async def chat(provider: str, request: Request):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("MOCK_PORT", "8100")), log_level="warning")
+    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("MOCK_PORT") or os.environ.get("PORT") or 8100), log_level="warning")

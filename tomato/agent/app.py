@@ -1,12 +1,14 @@
 """Tomato refund-resolution agent. It only ever talks to the gateway."""
+import hmac
 import json
 import os
 import uuid
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from openai import APIError, AsyncOpenAI
 from pydantic import BaseModel, Field
 
+from ..bodylimit import BodyLimit
 from . import orders
 
 SYSTEM = """You are Tomato's refund assistant. Use the tools; never guess order data.
@@ -14,9 +16,18 @@ For a refund request: get_order, then check_refund_eligibility, then calculate_r
 Tell the customer the amount and ask them to confirm. Only after they reply yes, call create_refund_request.
 If the order is missing or not eligible, say why, briefly."""
 
-app = FastAPI(title="Tomato refund agent")
+app = FastAPI(title="Tomato refund agent", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(BodyLimit, limit=20_000)
 db = orders.connect()
 sessions = {}
+MAX_SESSIONS, MAX_TURNS = 1000, 20
+
+
+def authorised(authorization: str = Header("")):
+    """With AGENT_TOKEN set (any public deployment), callers need it: every turn spends the agent team's budget."""
+    token = os.environ.get("AGENT_TOKEN", "")
+    if token and not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+        raise HTTPException(401, "invalid token")
 
 
 def client():
@@ -55,9 +66,13 @@ async def run_turn(session, message, llm):
             "tool_calls": made, "correlation_id": correlation}
 
 
-@app.post("/chat")
+@app.post("/chat", dependencies=[Depends(authorised)])
 async def chat(body: ChatIn):
     session = sessions.setdefault(body.session_id, {"history": [], "pending": None, "turn": 0, "last_user": ""})
+    if session["turn"] >= MAX_TURNS:
+        raise HTTPException(429, "conversation too long; start a new session")
+    while len(sessions) > MAX_SESSIONS:
+        sessions.pop(next(iter(sessions)))
     checkpoint, before = len(session["history"]), (session["turn"], session["pending"])
     try:
         return await run_turn(session, body.message, client())
@@ -67,7 +82,7 @@ async def chat(body: ChatIn):
         raise HTTPException(502, f"gateway error: {getattr(exc, 'status_code', None) or type(exc).__name__}")
 
 
-@app.get("/orders")
+@app.get("/orders", dependencies=[Depends(authorised)])
 def list_orders():
     return [dict(r) for r in db.execute("SELECT order_id, item, amount_inr, status, delivered_on FROM orders")]
 

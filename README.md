@@ -98,3 +98,11 @@ The bottleneck is CPU contention in one Python process: throughput stays near 50
 - Token estimates are used only when a provider sends no usage (rows are marked `estimated`).
 - One rare race during a Redis rebuild can leave a single request's spend out of the live counter; the ledger is still correct.
 - Gemini list prices checked 2026-12-23; Groq prices in `tomato/config.py` were not re-verified.
+
+## Admin UI
+
+Open `http://localhost:8001/` and sign in with the admin token (or a team admin token). Dark or light, `Ctrl+K` opens a
+command palette. No build step and no CDN: third-party JavaScript is vendored in `tomato/web/vendor/`. Change the look in
+`tomato/web/theme.css`. Views, sources and licences: [docs/UI.md](docs/UI.md).
+
+![Dashboard](docs/screenshots/02-dashboard.png)

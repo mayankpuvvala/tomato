@@ -5,7 +5,8 @@ import time
 import httpx
 from openai import OpenAI
 
-gateway, control = "http://localhost:8000", "http://localhost:8001"
+gateway = os.environ.get("GATEWAY_URL", "http://localhost:8000")
+control = os.environ.get("CONTROL_URL", "http://localhost:8001")
 key = httpx.post(f"{gateway}/api/eval/team", json={"rpm": 100}).json()["api_key"]
 client = OpenAI(base_url=f"{gateway}/v1", api_key=key)
 

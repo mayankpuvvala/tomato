@@ -7,8 +7,10 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from ..bodylimit import BodyLimit
 from .. import config, db, guardrails, mcp_server, queries, routing
 
 _mcp_app = mcp_server.mcp.streamable_http_app()
@@ -23,7 +25,8 @@ async def lifespan(app):
     await app.state.pool.close()
 
 
-app = FastAPI(title="Tomato AI Control Plane", lifespan=lifespan)
+app = FastAPI(title="Tomato AI Control Plane", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(BodyLimit)
 
 
 def _token(request):
@@ -373,9 +376,13 @@ async def healthz():
     return {"ok": True}
 
 
+WEB = Path(__file__).parent.parent / "web"
+app.mount("/static", StaticFiles(directory=WEB), name="static")  # public: UI code and vendored JS only
+
+
 @app.get("/")
 async def ui():
-    return FileResponse(Path(__file__).parent.parent / "web" / "index.html")
+    return FileResponse(WEB / "index.html")
 
 
 @app.middleware("http")

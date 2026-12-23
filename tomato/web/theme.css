@@ -1,0 +1,58 @@
+/* Design tokens: the only file to edit to change the look.
+ * Colour values: shadcn/ui "zinc" theme (MIT, Copyright (c) 2023 shadcn; vendor/licenses/shadcn-ui.txt).
+ * --brand, --ok, --warn and --chart-* are ours. Dark is the default; data-theme="light" switches. */
+:root {
+  color-scheme: dark;
+  --background: oklch(0.141 0.005 285.823);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.21 0.006 285.885);
+  --popover: oklch(0.21 0.006 285.885);
+  --primary: oklch(0.92 0.004 286.32);
+  --primary-foreground: oklch(0.21 0.006 285.885);
+  --muted: oklch(0.274 0.006 286.033);
+  --muted-foreground: oklch(0.705 0.015 286.067);
+  --accent: oklch(0.274 0.006 286.033);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.552 0.016 285.938);
+  --sidebar: oklch(0.175 0.006 285.885);
+
+  --brand: oklch(0.68 0.19 28);
+  --ok: oklch(0.75 0.16 155);
+  --warn: oklch(0.8 0.15 80);
+  --chart-1: oklch(0.68 0.19 28);
+  --chart-2: oklch(0.65 0.13 250);
+  --bar: oklch(0.68 0.19 28 / 22%);
+
+  --radius: 0.625rem;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
+  --glow: radial-gradient(900px 300px at 70% -100px, oklch(0.68 0.19 28 / 10%), transparent);
+  --shadow: 0 1px 2px oklch(0 0 0 / 25%);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: oklch(0.985 0 0);
+  --foreground: oklch(0.141 0.005 285.823);
+  --card: oklch(1 0 0);
+  --popover: oklch(1 0 0);
+  --primary: oklch(0.21 0.006 285.885);
+  --primary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.967 0.001 286.375);
+  --muted-foreground: oklch(0.5 0.016 285.938);
+  --accent: oklch(0.955 0.002 286.375);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.92 0.004 286.32);
+  --input: oklch(0.88 0.004 286.32);
+  --ring: oklch(0.705 0.015 286.067);
+  --sidebar: oklch(0.975 0 0);
+
+  --brand: oklch(0.56 0.2 28);
+  --ok: oklch(0.52 0.14 155);
+  --warn: oklch(0.55 0.13 70);
+  --chart-1: oklch(0.56 0.2 28);
+  --chart-2: oklch(0.5 0.15 255);
+  --bar: oklch(0.56 0.2 28 / 14%);
+  --shadow: 0 1px 2px oklch(0 0 0 / 6%);
+}

@@ -9,20 +9,32 @@ _quality = [0.0, {}]  # [expires_at, scores]
 POLICIES = ("cheapest", "fastest", "best_quality")
 
 
-async def observed(redis, pool):
-    """Live latency (Redis EWMA) and evaluated quality (eval runs)."""
-    names = list(config.MODELS)
-    latency = await redis.mget([f"lat:{n}" for n in names])
+async def observed(redis, pool, policy):
+    """Live latency (Redis EWMA) and evaluated quality (eval runs); each is read only for the policy that uses it."""
+    if policy == "fastest":
+        names = list(config.MODELS)
+        latency = await redis.mget([f"lat:{n}" for n in names])
+        return {n: float(v) for n, v in zip(names, latency) if v}, {}
+    if policy != "best_quality":
+        return {}, {}
     if time.monotonic() >= _quality[0]:
         rows = await pool.fetch("SELECT model, quality FROM model_scores")
         _quality[:] = [time.monotonic() + config.AUTH_CACHE_S, {r["model"]: r["quality"] for r in rows}]
-    quality = _quality[1]
-    return {n: float(v) for n, v in zip(names, latency) if v}, quality
+    return {}, _quality[1]
+
+
+# One round trip, and concurrent requests cannot overwrite each other's sample.
+_EWMA = """
+local old = redis.call('GET', KEYS[1])
+local ms = tonumber(ARGV[1])
+if old then ms = 0.8 * tonumber(old) + 0.2 * ms end
+redis.call('SET', KEYS[1], tostring(ms), 'EX', 3600)
+return 1
+"""
 
 
 async def record_latency(redis, model, ms):
-    old = await redis.get(f"lat:{model}")
-    await redis.set(f"lat:{model}", ms if old is None else 0.8 * float(old) + 0.2 * ms, ex=3600)
+    await redis.eval(_EWMA, 1, f"lat:{model}", ms)
 
 
 def order(policy, requested, allowed, providers, latency, quality, prompt_tokens):

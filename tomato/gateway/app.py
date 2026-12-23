@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import random
+import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -14,10 +15,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from .. import cache, config, db, guardrails, prompts, routing, tracing, upstream
+from ..bodylimit import BodyLimit
 from ..limits import Limits
 
 log = logging.getLogger("tomato.gateway")
 _background = set()
+MAX_BODY_BYTES = int(config.env("MAX_BODY_BYTES", str(1_000_000)))
+MAX_OUTPUT_TOKENS = int(config.env("MAX_OUTPUT_TOKENS", "4096"))
+MAX_CHOICES = 4
 
 
 class GatewayError(Exception):
@@ -36,10 +41,17 @@ def spawn(coro):
     task.add_done_callback(_background.discard)
 
 
+async def _no_reset(conn):
+    pass
+
+
 @asynccontextmanager
 async def lifespan(app):
     s = app.state
-    s.pool = await db.connect(size=int(config.env("DB_POOL", "20")))
+    # The gateway sets no session state, so returning a connection needs no extra RESET round trip
+    # (asyncpg still rolls back an open transaction before this runs).
+    s.pool = await db.connect(size=int(config.env("DB_POOL", "20")), reset=_no_reset)
+    s.providers = config.providers()  # the environment is fixed for the life of the process
     # A blocking pool queues under load instead of failing with "Too many connections".
     s.redis = redis_async.Redis(connection_pool=redis_async.BlockingConnectionPool.from_url(
         config.REDIS_URL, decode_responses=True, max_connections=int(config.env("REDIS_POOL", "200")), timeout=5))
@@ -56,7 +68,8 @@ async def lifespan(app):
     await s.pool.close()
 
 
-app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
+app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(BodyLimit, limit=MAX_BODY_BYTES)
 
 
 @app.exception_handler(GatewayError)
@@ -161,6 +174,18 @@ class Context:
         self.completion_tokens += completion_tokens
         self.cost += cost
 
+    async def record_timeout(self, model, prompt_tokens, completion_tokens, kind, reservation):
+        """The provider may still charge for an attempt we gave up on, so the reserved estimate is billed.
+        It is not added to the token counts returned to the client, which describe the answer it got."""
+        cost = model.cost_micro_inr(prompt_tokens, completion_tokens)
+        await self.s.pool.execute(
+            "INSERT INTO usage_ledger (request_id, team_id, key_id, provider, model, kind, prompt_tokens, "
+            "completion_tokens, cost_micro_inr, estimated) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE)",
+            self.id, self.team["id"], self.key["id"], model.provider, model.name, kind,
+            prompt_tokens, completion_tokens, cost)
+        await self.s.limits.settle(self.team["id"], reservation, cost, prompt_tokens + completion_tokens)
+        self.cost += cost
+
 
 async def bill_embedding(ctx, tokens):
     """Embedding spend counts against the INR budget; its tokens are kept out of chat token totals."""
@@ -171,9 +196,6 @@ async def bill_embedding(ctx, tokens):
         ctx.id, ctx.team["id"], ctx.key["id"], config.EMBEDDING_PROVIDER, config.EMBEDDING_MODEL, tokens, cost)
     await ctx.s.limits.settle(ctx.team["id"], "none", cost, 0)
     ctx.cost += cost
-
-
-MAX_BODY_BYTES = int(config.env("MAX_BODY_BYTES", str(1_000_000)))
 
 
 def scrub(value):
@@ -245,7 +267,7 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
     """Returns (model, result, reservation_id, estimated_prompt_tokens). Only returns once a provider has
     answered (for streams: sent its first chunk), so switching providers here is invisible to the client."""
     s, deadline = ctx.s, time.monotonic() + config.REQUEST_DEADLINE_S
-    providers = config.providers()
+    providers = s.providers
     estimate = estimate_tokens(body["messages"], body.get("tools"))
     skipped, last_error, attempted = [], None, False
 
@@ -271,9 +293,12 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
                     result = await ctx.timed(asyncio.wait_for(
                         call(s.client, providers[model.provider], payload, limit), limit))
                 except asyncio.TimeoutError:
-                    raise upstream.UpstreamError(408, "upstream timeout")
+                    raise upstream.UpstreamError(408, "upstream timeout", billable=True)
             except upstream.UpstreamError as exc:
-                await s.limits.settle(ctx.team["id"], reservation, 0, 0)
+                if exc.billable:
+                    await ctx.record_timeout(model, estimate, out_tokens, kind, reservation)
+                else:
+                    await s.limits.settle(ctx.team["id"], reservation, 0, 0)
                 last_error = exc
                 ctx.attempts.append({"provider": model.provider, "model": model.name, "status": exc.status,
                                      "error": guardrails.redact(exc.message)[0][:200],
@@ -425,6 +450,11 @@ async def handle(ctx, request):
     except Exception:
         raise GatewayError(400, "invalid_request_error", "Request body must be a JSON object")
     check_body(body)
+    for field in ("max_tokens", "max_completion_tokens"):
+        if body.get(field) is not None:
+            body[field] = min(body[field], MAX_OUTPUT_TOKENS)
+    if body.get("n") is not None:
+        body["n"] = min(body["n"], MAX_CHOICES)
     ctx.stream = bool(body.get("stream"))
     messages = clean_messages(body.get("messages") or [])
 
@@ -454,7 +484,8 @@ async def handle(ctx, request):
         if body.get(field) is not None:
             body[field], n = guardrails.redact_value(body[field])
             redactions += n
-    max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or config.DEFAULT_MAX_TOKENS
+    max_tokens = min(body.get("max_completion_tokens") or body.get("max_tokens") or config.DEFAULT_MAX_TOKENS,
+                     MAX_OUTPUT_TOKENS)
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
     policy = ctx.team["routes"].get(ctx.route, ctx.team["routing_policy"])
     requested = body.get("model") or "auto"
@@ -470,7 +501,7 @@ async def handle(ctx, request):
         query = cache.eligible(body, messages, redactions)
     if query and config.EMBEDDING_PROVIDER not in chaos:
         try:
-            embedding, embed_tokens = await ctx.timed(upstream.embed(s.client, query, timeout=3.0))
+            embedding, embed_tokens = await ctx.timed(upstream.embed(s.client, query, timeout=3.0, providers=s.providers))
         except Exception as exc:
             log.warning("embedding failed, cache bypassed: %s", type(exc).__name__)
         if embedding:
@@ -487,8 +518,8 @@ async def handle(ctx, request):
                 return replay_as_stream(ctx, data, include_usage) if ctx.stream else JSONResponse(data, headers=ctx.headers())
             ctx.cache_state = "miss"
 
-    latency, quality = await routing.observed(s.redis, s.pool)
-    candidates = routing.order(policy, requested, allowed, set(config.providers()), latency, quality,
+    latency, quality = await routing.observed(s.redis, s.pool, policy)
+    candidates = routing.order(policy, requested, allowed, set(s.providers), latency, quality,
                                estimate_tokens(messages, body.get("tools")))
     ab = ctx.team["ab"]
     if ab and requested not in config.MODELS:
@@ -670,7 +701,7 @@ async def stream_response(ctx, candidates, body, chaos, max_tokens, include_usag
 
 @app.get("/v1/models")
 async def models():
-    names = [m for m in config.MODELS.values() if m.provider in config.providers()]
+    names = [m for m in config.MODELS.values() if m.provider in app.state.providers]
     return {"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "tomato"}] +
             [{"id": m.name, "object": "model", "owned_by": m.provider} for m in names]}
 
@@ -679,12 +710,16 @@ async def models():
 async def healthz():
     await app.state.redis.ping()
     await app.state.pool.fetchval("SELECT 1")
-    states = {p: await app.state.limits.breaker_state(p) for p in config.providers()}
+    states = {p: await app.state.limits.breaker_state(p) for p in app.state.providers}
     return {"ok": True, "breakers": states}
 
 
 @app.get("/metrics")
-async def metrics():
+async def metrics(request: Request):
+    if not config.ENABLE_EVAL_HOOKS:
+        sent = request.headers.get("authorization", "").encode()
+        if not config.ADMIN_TOKEN or not secrets.compare_digest(sent, f"Bearer {config.ADMIN_TOKEN}".encode()):
+            raise GatewayError(401, "invalid_api_key", "Admin token required")
     s = app.state
     values = {"tomato_requests_total": s.metrics["requests"], "tomato_errors_total": s.metrics["errors"],
               "tomato_fallbacks_total": s.metrics["fallbacks"], "tomato_cache_hits_total": s.metrics["cache_hits"],
@@ -696,7 +731,7 @@ async def metrics():
 if config.ENABLE_EVAL_HOOKS:
     @app.get("/api/eval/providers")
     async def eval_providers():
-        return {"providers": sorted(config.providers())}
+        return {"providers": sorted(app.state.providers)}
 
     @app.post("/api/eval/team")
     async def eval_team(request: Request):

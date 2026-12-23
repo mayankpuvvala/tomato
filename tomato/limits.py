@@ -20,6 +20,7 @@ return {1, 0}
 
 # KEYS: budget hash, reservation hash, expiry zset.  ARGV: now, ttl, id, cost, tokens, cost_limit, token_limit
 _RESERVE = """
+if redis.call('HEXISTS', KEYS[1], 'loaded') == 0 then return 'unloaded' end
 for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[1])) do
   local v = redis.call('HGET', KEYS[2], id)
   if v then
@@ -134,8 +135,11 @@ class Limits:
         return int(float(team["budget_inr"]) * 1_000_000)
 
     async def exhausted(self, team):
-        await self._load(team["id"])
-        cost, tokens = await self.redis.hmget(self._keys(team["id"])[0], "cost", "tokens")
+        key = self._keys(team["id"])[0]
+        cost, tokens, loaded = await self.redis.hmget(key, "cost", "tokens", "loaded")
+        if loaded is None:
+            await self._load(team["id"])
+            cost, tokens = await self.redis.hmget(key, "cost", "tokens")
         if int(cost or 0) >= self.cost_limit(team):
             return "inr"
         if team["token_budget"] is not None and int(tokens or 0) >= team["token_budget"]:
@@ -144,12 +148,14 @@ class Limits:
 
     async def reserve(self, team, reservation_id, cost, tokens):
         """Returns None on success, else which budget is exhausted ('inr' or 'tokens')."""
-        await self._load(team["id"])
         token_limit = -1 if team["token_budget"] is None else team["token_budget"]
-        result = await self.redis.eval(
-            _RESERVE, 3, *self._keys(team["id"]), int(time.time()), config.RESERVATION_TTL_S,
-            reservation_id, cost, tokens, self.cost_limit(team), token_limit)
-        return None if result == "ok" else result
+        while True:
+            result = await self.redis.eval(
+                _RESERVE, 3, *self._keys(team["id"]), int(time.time()), config.RESERVATION_TTL_S,
+                reservation_id, cost, tokens, self.cost_limit(team), token_limit)
+            if result != "unloaded":
+                return None if result == "ok" else result
+            await self._load(team["id"])
 
     async def settle(self, team_id, reservation_id, cost, tokens):
         await self.redis.eval(_SETTLE, 3, *self._keys(team_id), reservation_id, cost, tokens)
