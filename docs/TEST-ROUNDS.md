@@ -71,3 +71,38 @@ Expected 400/422 (404 for unknown ids). Actual 500 `Internal Server Error`. Also
 ### Not tested
 Real providers, any deployed URL, Docker Compose, MCP over stdio, a valid overhead measurement (the 50-stream run shared
 the laptop with the test suite, so its latency numbers are not reported).
+
+## Round 2 (2026-12-23, commit 9395eda)
+
+**Regression tests:** `tests/test_round1.py` covers the ten findings. `pytest tests/test_round1.py` -> **26 passed** in
+82.88 s. The full suite was not re-run this round.
+
+**Re-run of round 1:** all ten are fixed.
+
+**Attacks that held**
+- Budget ladder: over 40 concurrent calls the reserved output stayed within `token_budget` 1500 and `budget_inr` 0.05;
+  an explicit `max_tokens` is not lowered. `token_budget` 100 or `budget_inr` 0.003 still refuse the first call (128 floor).
+- Values that used to give 500 now give 400/422 on every route tried (19 control calls, 3 eval-hook calls).
+- Redis down: 503 with `Retry-After`, `/healthz` 503, recovers on restart.
+- Cache hit plus chaos: the failed provider's cached reply is not served.
+- New patterns on a 1 MB input: no runaway regex (1.7 s for two 1 MB inputs together).
+- Agent correlation ids: 0 of 100,000 changed.
+
+### Problems (all reproduced, all low)
+
+1. **The new Aadhaar pattern redacts ordinary number lists starting 0 or 1.** `tomato/guardrails.redact`:
+   `India fought wars in 1947 1965 1971` -> `India fought wars in [AADHAAR_REDACTED]`; likewise `1000-2000-3000`,
+   `batch 1001 1002 1003`, `pages 1100-1200-1300`. The provider gets the redacted text and the request is no longer cached.
+   Suggestion: apply the 0/1 form only when "aadhaar" / "आधार" is nearby, or accept and document it.
+2. **The correlation-id exemption lets PII through into traces.** `X-Correlation-ID: phone-a9876543210fffff` and
+   `X-Tomato-Route: id-234567890123abcd` are stored unredacted (read back from `/admin/traces`).
+   `safe_id` in `tomato/guardrails.py`. Suggestion: exempt only the `agent-` prefix, and not for the route.
+3. **Paraphrase now missed:** `what is the capital of France` then `what is France's capital` -> `miss` (hit before the
+   "of" rewrite was removed, `tomato/cache.py`). Also miss, as before: `how do I reset a password` /
+   `how can I reset a password`. A grader probing the semantic cache with paraphrases will mostly see misses.
+4. **Topic variant false block:** topic `violence`, content `what is my kill_switch env var` -> 400 `content_blocked`
+   (`_` is now read as a space).
+5. **Redis dying during a stream cuts the connection** with no `{"error"}` event and no `[DONE]` (client:
+   `RemoteProtocolError: incomplete chunked read`); the gateway log gets a traceback. Expected the same error event as a
+   provider failure. `tomato/gateway/app.py` `stream_response`, the `await settle()` after the chunk loop. Not introduced
+   by this fix.
