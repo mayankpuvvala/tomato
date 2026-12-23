@@ -58,7 +58,7 @@ Mock embeddings: hashed bag of content words (same words => similarity 1.0).
 | GET `/admin/stats?hours=24` | `{requests, errors, error_rate, p50_ms, p95_ms, cache_hit_rate, fallbacks, spend_by_team:[{team, cost_inr}], provider_failures:{}, ab:[]}` |
 | GET `/admin/shadow/report` | comparison of primary vs shadow |
 `GET /admin/me` -> `{role, team_id}`. `GET /admin/teams` and `/admin/stats` are super-admin only.
-Team admin token: may read and patch only its own team (not budgets), manage its own keys, read its own usage and traces. Anything else: 403.
+Team admin token: may read and patch only its own team (not budgets or shadow traffic; keys up to the default RPM), manage its own keys, read its own usage and traces. Anything else: 403.
 UI: `GET /` on the control service. MCP: `python -m tomato.mcp_server` (stdio) and `/mcp` on control.
 
 ## Trace fields

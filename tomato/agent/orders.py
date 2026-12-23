@@ -41,7 +41,9 @@ def connect(path=None):
 
 def get_order(db, order_id, **_):
     row = db.execute("SELECT * FROM orders WHERE order_id=?", (str(order_id),)).fetchone()
-    return dict(row) if row else {"error": "order_not_found", "order_id": str(order_id)}
+    if not row:
+        return {"error": "order_not_found", "order_id": str(order_id)}
+    return {**dict(row), "phone": "******" + row["phone"][-4:]}  # the model never needs the full number
 
 
 def check_refund_eligibility(db, order_id, **_):

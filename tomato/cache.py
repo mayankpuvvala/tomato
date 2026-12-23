@@ -74,8 +74,8 @@ def eligible(body, messages, redactions):
     return None if not query or len(query) > 2000 or _PERSONAL.search(query) else query
 
 
-def scope(team_id, prompt_ref, policy, route, body, messages):
-    parts = [team_id, prompt_ref, policy, route, body.get("model"),
+def scope(team_id, prompt_ref, policy, route, body, messages, allowed=()):
+    parts = [sorted(allowed), team_id, prompt_ref, policy, route, body.get("model"),
              [guardrails.text_of(m.get("content")) for m in messages if m.get("role") != "user"],
              [body.get(k) for k in ("temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "seed")]]
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()
