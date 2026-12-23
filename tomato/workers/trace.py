@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import asyncpg
 import redis.asyncio as redis_async
 
-from .. import config, db, tracing
+from .. import config, db, heartbeat, tracing
 
 log = logging.getLogger("tomato.trace")
 GROUP = "writers"
@@ -48,6 +48,7 @@ async def main():
                 reply = await redis.xreadgroup(GROUP, consumer, {tracing.TRACE_STREAM: ">"}, count=100, block=500)
                 entries = reply[0][1] if reply else []
             if not entries:
+                await pool.fetchval("SELECT 1")  # an idle worker that cannot write is not healthy
                 await asyncio.sleep(0.1)
             for entry_id, fields in entries:
                 try:
@@ -55,6 +56,7 @@ async def main():
                 except (KeyError, ValueError, TypeError, asyncpg.DataError, asyncpg.IntegrityConstraintViolationError):
                     log.error("discarding unwritable event %s", entry_id)  # otherwise it blocks the queue forever
                 await redis.xack(tracing.TRACE_STREAM, GROUP, entry_id)
+            heartbeat.beat("trace")
         except Exception as exc:  # database or Redis down: events stay pending and are retried
             log.warning("trace worker retrying: %s", type(exc).__name__)
             ready = False

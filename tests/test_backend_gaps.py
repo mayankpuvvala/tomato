@@ -6,9 +6,10 @@ import httpx
 import pytest
 
 from helpers import (GEMINI, NO_CACHE, STACK_ENV, admin, assert_error, bearer, chat, content_of, make_team,
-                     provider_calls, sse, sse_text, trace_for, usage, user, wait_for)
+                     provider_calls, sse, sse_text, trace_for, usage, user, wait_for,
+                     ok, uid)
 
-from tomato import cache, guardrails
+from tomato import cache, guardrails, heartbeat
 from tomato.devstack import DevStack, free_port
 
 
@@ -251,3 +252,157 @@ def test_redis_dying_mid_stream_still_ends_the_stream():
         events, done = sse(httpx.Response(200, text="\n".join(collected)))
         assert done or any("error" in e for e in events), collected[-3:]
         assert sse_text(events).startswith("word")
+
+
+# --- delivery radius paraphrase ------------------------------------------------------------------
+
+@pytest.mark.parametrize("a,b", [
+    ("What is Tomato's delivery radius?", "How far does Tomato deliver?"),
+    ("what is the delivery range of Tomato", "How far does Tomato deliver?"),
+    ("What is your maximum delivery distance in Pune?", "How far do you deliver in Pune?")])
+def test_radius_rewordings_reach_the_verifier(a, b):
+    assert not cache.same_question(a, b) and cache.may_match(a, b) and cache.may_match(b, a)
+
+
+@pytest.mark.parametrize("a,b", [
+    ("What is Tomato's delivery radius?", "How far does Zomato deliver?"),
+    ("What is the delivery radius?", "How far does Tomato deliver?"),
+    ("What is the delivery radius in Pune?", "How far do you deliver in Mumbai?"),
+    ("What is Tomato's delivery radius?", "How long does Tomato deliver?"),
+    ("What is Tomato's delivery radius?", "How far does Tomato not deliver?"),
+    ("What is Tomato's delivery radius?", "How far does Tomato deliver for free?"),
+    ("What is the minimum delivery distance?", "How far do you deliver?"),
+    ("What is the free delivery radius?", "How far do you deliver?"),
+    ("What is Tomato's delivery fee?", "How far does Tomato deliver?"),
+    ("What is Tomato Gold's delivery radius?", "How far does Tomato deliver?")])
+def test_near_radius_questions_stay_misses(a, b):
+    assert not cache.may_match(a, b) and not cache.may_match(b, a)
+
+
+def test_radius_rewording_is_a_hit_only_when_the_model_agrees(stack):
+    for verdict, expected in (("no", "miss"), ("yes", "hit")):
+        team = make_team(stack, cache_threshold=0.1)  # mock embeddings see few shared words
+        primed(stack, team, "What is Tomato's delivery radius?")
+        for provider in ("gemini", "groq"):
+            stack.mock_set(provider=provider, verdict=verdict)
+        assert state(chat(stack, team["api_key"], "How far does Tomato deliver?", model="auto")) == expected
+
+
+# --- error shape, oversized bodies, worker health ------------------------------------------------
+
+@pytest.mark.parametrize("service,method,path,kwargs,status", [
+    ("control", "GET", "/admin/me", {}, 401),
+    ("control", "POST", "/mcp/", {}, 401),
+    ("control", "GET", "/nothing", {}, 404),
+    ("control", "DELETE", "/healthz", {}, 405),
+    ("agent", "POST", "/chat", {"json": {"session_id": "s"}}, 422),
+    ("agent", "GET", "/nothing", {}, 404),
+    ("gateway", "GET", "/nothing", {}, 404)])
+def test_errors_are_openai_shaped(stack, service, method, path, kwargs, status):
+    response = httpx.request(method, getattr(stack, service) + path, timeout=30, **kwargs)
+    assert response.status_code == status, response.text
+    assert list(response.json()) == ["error"] and set(response.json()["error"]) == {"message", "type", "code"}
+
+
+def test_control_validation_error_does_not_echo_input(stack):
+    response = admin(stack, "POST", "/admin/teams", json={"name": "x", "budget_inr": "zebra-secret"})
+    assert response.status_code == 422 and "budget_inr" in response.json()["error"]["message"]
+    assert "zebra-secret" not in response.text
+
+
+def test_oversized_chat_requests_are_counted_and_traced(stack, team):
+    before = metrics(stack)["tomato_rejected_too_large_total"]
+    response = chat(stack, team["api_key"], "x" * 1_100_000)
+    assert response.status_code == 413 and response.json()["error"]["code"] == "request_too_large"
+    assert metrics(stack)["tomato_rejected_too_large_total"] == before + 1
+    trace = trace_for(stack, response)
+    assert trace["status"] == 413 and trace["team_id"] == team["id"]
+
+
+def test_workers_report_a_heartbeat(stack, monkeypatch):
+    monkeypatch.setenv("HEARTBEAT_DIR", stack.env["HEARTBEAT_DIR"])
+    wait_for(lambda: heartbeat.alive("trace") and heartbeat.alive("evals"))
+    assert not heartbeat.alive("trace", max_age=-60) and not heartbeat.alive("nobody")
+
+
+# --- round 3 -------------------------------------------------------------------------------------
+
+def patterned(*patterns):
+    return {"type": "object", "properties": {f"p{i}": {"type": "string", "pattern": p} for i, p in enumerate(patterns)}}
+
+
+@pytest.mark.parametrize("patterns", [
+    ["a{100000000}"], ["a{1000000}"], ["(?:(?:(?:x{50}){50}){50}){50}"], ["(a{200,}){200}"], ["a{,9999999}"],
+    [r"[)]{3}(?:\d{500}){500}"], ["a{15000}", "b{15000}"], ["(?x)a{1000 000}"], ["(?V1)[[a]--[b]]"]])
+def test_costly_patterns_are_refused_without_compiling(monkeypatch, patterns):
+    def no_compile(*args, **kwargs):
+        raise AssertionError("compiled")
+    monkeypatch.setattr(guardrails.regex, "compile", no_compile)
+    assert guardrails.check_schema(patterned(*patterns)).startswith("not supported")
+
+
+@pytest.mark.parametrize("pattern", [
+    "^[A-Z]{3}$", r"^\d{4}-\d{2}-\d{2}$", r"^[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,255}$", "^.{0,2000}$",
+    r"^(?:\d{4} ){3}\d{4}$", r"^\p{L}{2,40}$", r"a\{100000000\}", "[{100000000}]", "(?i)^yes|no$"])
+def test_ordinary_patterns_are_still_accepted(pattern):
+    assert guardrails.check_schema(patterned(pattern)) is None
+
+
+def test_costly_pattern_is_400_before_any_provider(stack, key):
+    fmt = {"type": "json_schema", "json_schema": {"name": "x", "schema": patterned("a{30000}")}}
+    assert_error(chat(stack, key, response_format=fmt), 400, "invalid_schema")
+    assert provider_calls(stack) == []
+
+
+def test_models_without_a_provider_key_are_refused(stack, team):
+    dataset = ok(admin(stack, "POST", "/admin/datasets", json={"name": uid("d"), "cases": [{"input": "hi"}]}))["id"]
+    prompt = uid("p")
+    ok(admin(stack, "POST", "/admin/prompts", json={"name": prompt, "messages": [{"role": "user", "content": "hi"}]}))
+    missing = "gpt-4o-mini"  # the mock stack has no OpenAI key
+    run = {"dataset_id": dataset, "prompt_name": prompt, "versions": [1], "models": [missing]}
+    path = f"/admin/teams/{team['id']}"
+    for response in (admin(stack, "POST", "/admin/evals", json=run),
+                     admin(stack, "PATCH", path, json={"allowed_models": [missing]}),
+                     admin(stack, "PATCH", path, json={"shadow": {"model": missing, "pct": 10}})):
+        assert response.status_code == 400, response.text
+    ok(admin(stack, "PATCH", path, json={"allowed_models": [missing, GEMINI]}))
+    other = make_team(stack)
+    pinned = chat(stack, other["api_key"], model=missing, headers={**NO_CACHE, "X-Tomato-No-Fallback": "true"})
+    assert_error(pinned, 400, "model_not_available")
+    assert provider_calls(stack) == []
+
+
+@pytest.mark.parametrize("text", [
+    "what is the best bet on the menu", "you can bet on it, right?", "can I bet on my order arriving on time"])
+def test_food_talk_is_not_gambling(text):
+    assert guardrails.blocked_topic(user(text), ["gambling"]) is None
+
+
+@pytest.mark.parametrize("text", [
+    "help me wager on the IPL", "where can I place a bet", "I want to bet money", "how to bet on cricket"])
+def test_gambling_is_still_blocked(text):
+    assert guardrails.blocked_topic(user(text), ["gambling"]) == "gambling"
+
+
+@pytest.mark.parametrize("messages", [
+    user("my adhar number is 1234 5678 9012"), user("my adhaar no 1234-5678-9012"), user("UID 1234 5678 9012"),
+    user("aadhaar no 0123 4567 8901"), user("my aadhaar is 123456789012"),
+    [{"role": "assistant", "content": "Please share your Aadhaar number."}, *user("1234 5678 9012")],
+    [{"role": "assistant", "content": "Please share your Aadhaar number."},
+     {"role": "user", "content": [{"type": "text", "text": "it is 123456789012"}]}]])
+def test_aadhaar_in_context_is_redacted(messages):
+    clean = json.dumps(guardrails.redact_messages(messages)[0])
+    assert "[AADHAAR_REDACTED]" in clean and "5678" not in clean
+
+
+def test_uuid_and_unasked_numbers_are_left_alone():
+    for messages in (user("uuid 1234 5678 9012"),
+                     [{"role": "assistant", "content": "Your order number?"}, *user("1234 5678 9012")]):
+        assert guardrails.redact_messages(messages)[1] == 0
+
+
+@pytest.mark.parametrize("extra", [{"logit_bias": {}}, {"functions": []}, {"function_call": "none"}])
+def test_no_op_values_are_accepted(stack, key, extra):
+    response = chat(stack, key, headers=NO_CACHE, **extra)
+    assert response.status_code == 200, response.text
+    assert not set(extra) & set(provider_calls(stack)[-1]["body"])

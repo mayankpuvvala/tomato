@@ -78,6 +78,8 @@ MODELS = {m.name: m for m in [
     Model("gemini-3.5-flash-lite", "gemini", 0.30, 2.50, 1100, 0.85, (("reasoning_effort", "none"),)),
     Model("openai/gpt-oss-20b", "groq", 0.075, 0.30, 500, 0.72, (("reasoning_effort", "low"),)),
     Model("openai/gpt-oss-120b", "groq", 0.15, 0.60, 900, 0.88, (("reasoning_effort", "low"),)),
+    # optional third provider, on only when OPENAI_API_KEY is set (price not re-verified)
+    Model("gpt-4o-mini", "openai", 0.15, 0.60, 800, 0.80),
 ]}
 
 
@@ -105,5 +107,6 @@ def providers():
                  _keys("GEMINI_API_KEY", "GEMINI_API_KEY2", "Gemini_KEY")),
         Provider("groq", env("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
                  _keys("GROQ_API_KEY", "GROQ_API_KEY2")),
+        Provider("openai", env("OPENAI_BASE_URL", "https://api.openai.com/v1"), _keys("OPENAI_API_KEY")),
     ]
     return {p.name: p for p in table if p.keys}

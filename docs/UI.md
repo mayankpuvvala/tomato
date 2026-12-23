@@ -30,10 +30,16 @@ Rule: all data is rendered as React text. No `innerHTML` or `dangerouslySetInner
 - **Dashboard** (super admin): requests, p50, p95, error rate, cache hit rate, fallbacks; 1h / 24h / 7d window
   (`/admin/stats?hours=`); spend by team; provider failures; A/B table. The two charts are drawn from the latest 500
   traces (`/admin/traces`), so they do not follow the time window; the card note says how many traces they show.
-- **Teams**: create, new key, usage, keys, edit policy (dialog with the same JSON patch as before).
-- **Prompts**, **Evals**: save versions, promote, datasets, runs.
+- **Teams**: create (name, INR budget, optional token budget, routing policy, blocked topics), new key, usage, Keys, Edit
+  policy (token budget field, empty = no limit, plus a JSON patch of budget, routing, topics, cache, routes, shadow, A/B).
+  **Keys** opens a dialog listing the team's keys (id, prefix, requests per minute, active or revoked) with **Revoke** on
+  each active key, after a confirmation.
+- **Prompts**, **Evals**: save versions, promote, datasets (`contains`, `exact` or `json_schema`), runs (accuracy,
+  latency, cost, errors, schema compliance).
+- **Shadow** (super admin): primary vs shadow model (samples, errors, word-overlap similarity, latency, INR) and the
+  latest 20 sample pairs, PII redacted. Shadow traffic is switched on per team in Edit policy. Refreshes every 5 s.
 - **Traces**: table with a text filter over the loaded 100 rows; a side sheet shows one trace.
-- **My team** (team admin): budget bar, usage, policy, keys, revoke.
+- **My team** (team admin): budget bar, usage, policy, new key, keys, revoke.
 - Everywhere: Ctrl+K (Cmd+K) palette for navigation, theme and sign out; dark / light toggle (kept in `localStorage`);
   errors and confirmations as toasts.
 
@@ -52,4 +58,8 @@ Only MIT, Apache-2.0 and ISC code. No repository script or package install scrip
 
 ## Screenshots
 Taken with Playwright against the local stack with mock providers, in `docs/screenshots/`: login, dashboard (dark, light,
-phone width), command palette, teams, policy dialog, prompts, evals, traces, trace detail, my team.
+phone width), command palette, teams, policy dialog, prompts, evals, traces, trace detail, my team, and:
+
+![Team Keys dialog](screenshots/14-team-keys.png)
+
+![Shadow view](screenshots/15-shadow.png)

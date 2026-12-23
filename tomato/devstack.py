@@ -54,6 +54,7 @@ class DevStack:
             "GATEWAY_URL": self.gateway, "GATEWAY_PORT": str(port["gateway"]), "CONTROL_PORT": str(port["control"]),
             "AGENT_PORT": str(port["agent"]), "MOCK_PORT": str(port["mock"]), "AUTH_CACHE_S": "0",
             "AGENT_DB": str(self.dir / "orders.db"), "BACKOFF_BASE_S": "0.05",
+            "HEARTBEAT_DIR": str(self.dir),
         })
         if self.use_mock:
             for key in list(env):

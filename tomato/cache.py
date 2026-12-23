@@ -97,11 +97,32 @@ def _terms(words):
     return out
 
 
+# "What is Tomato's delivery radius?" asks what "How far does Tomato deliver?" asks, in no shared words. Only these
+# two whole-question shapes are recognised, and company and place must then be identical.
+_RADIUS = re.compile(r"what(?: is|'s) (?:the |your )?(?:max(?:imum)? )?(?:(?P<who>[a-z]+)(?:'s)? )?delivery "
+                     r"(?:radius|range|distance)(?: (?:of|for|at) (?P<of>[a-z]+))?(?P<place>(?: in [a-z]+)?)")
+_HOW_FAR = re.compile(r"how far (?:does|do|will|can) (?:(?P<who>[a-z]+) )?deliver(?P<place>(?: in [a-z]+)?)")
+
+
+def _distance_question(text):
+    """(company, place) for a question about how far delivery reaches, else None."""
+    text = text.lower().strip(" ?.!")
+    found = _RADIUS.fullmatch(text) or _HOW_FAR.fullmatch(text)
+    if not found:
+        return None
+    parts = found.groupdict()
+    who = [w for w in (parts["who"], parts.get("of")) if w and w not in ("you", "we", "the", "maximum", "max")]
+    return tuple(who), parts["place"]
+
+
 def may_match(a, b):
     """False when two questions visibly ask different things. True is not a match, only worth asking about."""
     originals = [t.replace("\u2019", "'") for t in (a, b)]
     if not all(t.isascii() for t in originals):  # the rules below only understand English
         return False
+    distance = [_distance_question(t) for t in originals]
+    if all(distance):
+        return distance[0] == distance[1]
     low = [t.lower().replace("'s", "") for t in originals]
     for pattern in (_QUESTION, _NEGATION, _NUMBER):
         if set(pattern.findall(low[0])) != set(pattern.findall(low[1])):
