@@ -417,6 +417,10 @@ async def ui():
 async def guard_mcp(request: Request, call_next):
     if request.url.path.startswith("/mcp") and not _is_super(_token(request)):
         return errors.response(401, "super admin only")
+    # Serve "/mcp" itself: the mount would redirect to "/mcp/", over http behind a TLS proxy, and clients then
+    # drop the Authorization header.
+    if request.url.path == "/mcp":
+        request.scope["path"] = "/mcp/"
     return await call_next(request)
 
 
