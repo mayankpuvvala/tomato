@@ -1,0 +1,36 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+  compose:
+    runs-on: ubuntu-latest
+    env:
+      ADMIN_TOKEN: ci-admin-token
+      INTERNAL_API_KEY: tomato_team_ci_internal_key
+      ENABLE_EVAL_HOOKS: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Point the gateway at mock providers
+        run: |
+          printf 'GEMINI_API_KEY=mock\nGROQ_API_KEY=mock\nGEMINI_BASE_URL=http://mock-providers:8100/gemini/v1\nGROQ_BASE_URL=http://mock-providers:8100/groq/v1\n' > .env
+      - run: docker compose --profile mock up -d --build --wait --wait-timeout 180 postgres redis mock-providers gateway control trace-worker eval-worker
+      - run: pip install httpx openai
+      - name: Smoke test the deployed stack
+        run: python scripts/compose_smoke.py
+      - name: Load test (real Postgres and Redis)
+        run: python scripts/loadtest.py --url http://localhost:8000 --mock http://localhost:8100 --out loadtest.json
+      - uses: actions/upload-artifact@v4
+        with: {name: loadtest, path: loadtest.json}
+      - if: failure()
+        run: docker compose --profile mock logs --tail 100

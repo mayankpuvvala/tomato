@@ -2,10 +2,13 @@
 import asyncio
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 from . import db, queries
 
-mcp = FastMCP("tomato-ai-platform", stateless_http=True, json_response=True, streamable_http_path="/")
+mcp = FastMCP("tomato-ai-platform", stateless_http=True, json_response=True, streamable_http_path="/",
+              # /mcp requires the admin token, and deployed hostnames are not known in advance.
+              transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 _pool = None
 
 

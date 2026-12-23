@@ -43,6 +43,7 @@ async def run_turn(session, message, llm):
         reply = response.choices[0].message
         if not reply.tool_calls:
             history.append({"role": "assistant", "content": reply.content or ""})
+            session["pending"] = orders.pending_offer(session, made, reply.content or "")
             return {"reply": reply.content or "", "tool_calls": made, "correlation_id": correlation}
         history.append({"role": "assistant", "content": reply.content,
                         "tool_calls": [c.model_dump(exclude_none=True) for c in reply.tool_calls]})
@@ -56,12 +57,13 @@ async def run_turn(session, message, llm):
 
 @app.post("/chat")
 async def chat(body: ChatIn):
-    session = sessions.setdefault(body.session_id, {"history": [], "offers": {}, "turn": 0, "last_user": ""})
-    checkpoint = len(session["history"])
+    session = sessions.setdefault(body.session_id, {"history": [], "pending": None, "turn": 0, "last_user": ""})
+    checkpoint, before = len(session["history"]), (session["turn"], session["pending"])
     try:
         return await run_turn(session, body.message, client())
     except APIError as exc:
         del session["history"][checkpoint:]
+        session["turn"], session["pending"] = before
         raise HTTPException(502, f"gateway error: {getattr(exc, 'status_code', None) or type(exc).__name__}")
 
 

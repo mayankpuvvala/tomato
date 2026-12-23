@@ -1,4 +1,4 @@
-"""Semantic cache. A hit needs: same scope (exact), cosine >= team threshold, AND the same content words.
+"""Semantic cache. A hit needs: same scope (exact), cosine >= team threshold, AND the same question once framing words are removed.
 Similarity alone is not trusted: "gold members" and "silver members" embed almost identically."""
 import hashlib
 import json
@@ -17,7 +17,6 @@ _FILLER = set("""a an the is are was were be been do does did can could would wi
 where which who whom whose please kindly tell me you your we us our i my it its this that these those of on in at to
 for from about with by and or as if there here explain describe give work works working hi hello hey thanks detail
 details information info some any more know want need like get got so just""".split())
-_NEGATIONS = {"not", "no", "never", "without", "except", "cannot", "cant", "dont", "isnt", "arent", "wont"}
 
 
 def content_words(text):
@@ -32,9 +31,32 @@ def content_words(text):
     return out
 
 
+_LEADING = re.compile(
+    r"^(?:(?:please|kindly|hi|hello|hey|can you|could you|would you)\s+)*"
+    r"(?:(?:what is|what are|whats|explain(?: to me)?|describe|tell me about|tell me|give me (?:details|information) (?:about|on))\s+)?")
+
+
+def canonical(text):
+    """The question with only its framing removed. Word order, question words and prepositions are kept, so
+    "where" is not "when" and "rupees to dollars" is not "dollars to rupees"."""
+    text = text.lower().replace("\u2019", "'").replace("what's", "what is").replace("'s", "").replace("n't", " not")
+    # "For X in Y, what is Z?" is "what is Z for X in Y?"
+    text = re.sub(r"^\s*((?:for|in|on|at) [^,?.!]+),\s*([^,]+?)[?.!\s]*$", r"\2 \1", text)
+    # Split on spaces and trim sentence punctuation only: \w would drop Hindi vowel signs and "C++" / "C#".
+    text = " ".join(t for t in (w.strip(".,!?;:\"'()[]{}\u2026\u0964") for w in text.split()) if t)
+    text = _LEADING.sub("", text)
+    text = re.sub(r"^how (?:(?:does|do) )?(.+) works?$", r"\1", text)
+    text = re.sub(r"\s+please$", "", text)
+    words = [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w
+             for w in text.split() if w not in ("a", "an", "the")]
+    # "refund policy at tomato" == "tomato's refund policy"
+    if len(words) > 2 and words[-2] in ("at", "of"):
+        words = [words[-1], *words[:-2]]
+    return words
+
+
 def same_question(a, b):
-    wa, wb = content_words(a), content_words(b)
-    return wa == wb and bool(wa & _NEGATIONS) == bool(wb & _NEGATIONS)
+    return canonical(a) == canonical(b)
 
 
 def eligible(body, messages, redactions):

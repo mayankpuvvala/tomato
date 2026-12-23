@@ -7,12 +7,18 @@ import sqlite3
 from datetime import date, timedelta
 
 REFUND_WINDOW_DAYS = 7
-_YES = re.compile(r"^\s*(?:yes|yeah|yep|sure|ok|okay|please do|please proceed|proceed|go ahead|confirm|confirmed|haan|ha)\b", re.I)
-_NO = re.compile(r"\b(?:no|not|don't|dont|cancel|stop|wait|nahi)\b", re.I)
+_STRONG = {"yes", "yeah", "yep", "sure", "ok", "okay", "proceed", "confirm", "confirmed", "go", "haan", "हाँ", "हां"}
+_SOFT = {"please", "ahead", "do", "it", "create", "the", "refund", "request", "with", "that", "now", "thank", "you", "ji",
+         "i", "want", "and", "जी"}
 
 
 def confirms(message):
-    return bool(_YES.match(message or "")) and not _NO.search(message or "")
+    """Only a short, unambiguous yes. Every token must be expected: other words, other scripts, numbers and
+    questions all mean "not yet"."""
+    words = [w.strip(".,!;:'\"()-।") for w in (message or "").lower().split()]
+    words = [w for w in words if w]
+    return ("?" not in (message or "") and 0 < len(words) <= 8
+            and bool(_STRONG & set(words)) and set(words) <= _STRONG | _SOFT)
 
 
 def connect(path=None):
@@ -64,10 +70,11 @@ def create_refund_request(db, order_id, session, **_):
     existing = db.execute("SELECT * FROM refunds WHERE order_id=?", (order_id,)).fetchone()
     if existing:
         return {**dict(existing), "status": "already_created"}
-    offered_at = session["offers"].get(order_id)
-    if offered_at is None or offered_at >= session["turn"] or not confirms(session["last_user"]):
+    offer = session.get("pending")
+    if (not offer or offer["order_id"] != order_id or offer["turn"] != session["turn"] - 1
+            or not confirms(session["last_user"])):
         return {"error": "confirmation_required",
-                "message": "Tell the customer the amount and wait for them to reply yes before creating the request."}
+                "message": "State the refund amount in digits and wait for the customer to reply yes before creating the request."}
     amount = calculate_refund_amount(db, order_id)
     if not amount.get("eligible"):
         return amount
@@ -86,8 +93,6 @@ def call(db, session, name, arguments):
         result = TOOLS[name](db, session=session, order_id=args["order_id"])
     except (KeyError, ValueError, TypeError):
         return {}, {"error": "bad_tool_call", "message": f"{name} needs an order_id"}
-    if name == "calculate_refund_amount" and result.get("eligible"):
-        session["offers"].setdefault(str(args["order_id"]), session["turn"])
     return args, result
 
 
@@ -98,3 +103,24 @@ SCHEMAS = [{"type": "function", "function": {"name": name, "description": descri
         ("check_refund_eligibility", "Check whether an order can be refunded."),
         ("calculate_refund_amount", "Calculate the refund amount. Always call this before offering a refund."),
         ("create_refund_request", "Create the refund. Only after the customer has confirmed with yes.")]]
+
+
+def pending_offer(session, calls, reply):
+    """Which refund may a "yes" in the NEXT message create? Exactly one order, whose amount the customer was
+    just told: freshly quoted, refused for lack of consent, or still on offer from the previous turn."""
+    quotes = session.setdefault("quotes", {})
+    touched = set()
+    for c in calls:
+        result, order_id = c["result"], str(c["arguments"].get("order_id", ""))
+        if c["name"] == "calculate_refund_amount" and result.get("eligible"):
+            quotes[order_id] = result["refund_amount_inr"]
+            touched.add(order_id)
+        elif result.get("error") == "confirmation_required":
+            touched.add(order_id)
+        elif c["name"] == "create_refund_request" and result.get("refund_id"):
+            quotes.pop(order_id, None)
+    previous = session.get("pending")
+    if not touched and previous and previous["turn"] == session["turn"] - 1:
+        touched.add(previous["order_id"])
+    stated = [o for o in touched if o in quotes and str(int(quotes[o])) in reply.replace(",", "")]
+    return {"order_id": stated[0], "turn": session["turn"]} if len(stated) == 1 else None

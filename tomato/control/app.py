@@ -7,7 +7,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from .. import config, db, mcp_server, queries, routing
+from .. import config, db, guardrails, mcp_server, queries, routing
 
 _mcp_app = mcp_server.mcp.streamable_http_app()
 
@@ -85,7 +85,7 @@ class TeamPatch(BaseModel):
     ab: ModelPct | None = None
 
 
-BUDGET_FIELDS = {"budget_inr", "token_budget"}
+SUPER_FIELDS = {"budget_inr", "token_budget", "shadow"}  # they spend platform or team money
 
 
 def _check(values):
@@ -137,8 +137,8 @@ async def get_team(team_id: int, who=Depends(caller)):
 async def patch_team(team_id: int, body: TeamPatch, who=Depends(caller)):
     own(who, team_id)
     values = body.model_dump(exclude_unset=True)
-    if who is not None and BUDGET_FIELDS & values.keys():
-        raise HTTPException(403, "only the super admin can change budgets")
+    if who is not None and SUPER_FIELDS & values.keys():
+        raise HTTPException(403, "only the super admin can change budgets or shadow traffic")
     _check(values)
     nullable = {"token_budget", "shadow", "ab"}
     values = {k: v for k, v in values.items() if v is not None or k in nullable}
@@ -249,7 +249,7 @@ async def promote(name: str, body: PromoteIn):
     return {"name": name, "production_version": body.version}
 
 
-@app.get("/admin/prompts/{name}", dependencies=[Depends(caller)])
+@app.get("/admin/prompts/{name}", dependencies=[Depends(require_super)])
 async def get_prompt(name: str):
     prompt = await _prompt(name)
     rows = await app.state.pool.fetch(
@@ -257,7 +257,7 @@ async def get_prompt(name: str):
     return {"name": name, "production_version": prompt["production_version"], "versions": [dict(r) for r in rows]}
 
 
-@app.get("/admin/prompts", dependencies=[Depends(caller)])
+@app.get("/admin/prompts", dependencies=[Depends(require_super)])
 async def list_prompts():
     names = await app.state.pool.fetch("SELECT name FROM prompts ORDER BY name")
     return [await get_prompt(r["name"]) for r in names]
@@ -339,6 +339,7 @@ async def traces(team_id: int | None = None, request_id: str | None = None, corr
     if who is not None:
         own(who, team_id if team_id is not None else who)
         team_id = who
+    correlation_id = guardrails.safe_id(correlation_id) if correlation_id else None  # stored the same way
     return await queries.traces(app.state.pool, team_id, request_id, correlation_id, limit)
 
 

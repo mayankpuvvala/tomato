@@ -40,7 +40,9 @@ def spawn(coro):
 async def lifespan(app):
     s = app.state
     s.pool = await db.connect(size=int(config.env("DB_POOL", "20")))
-    s.redis = redis_async.from_url(config.REDIS_URL, decode_responses=True)
+    # A blocking pool queues under load instead of failing with "Too many connections".
+    s.redis = redis_async.Redis(connection_pool=redis_async.BlockingConnectionPool.from_url(
+        config.REDIS_URL, decode_responses=True, max_connections=int(config.env("REDIS_POOL", "200")), timeout=5))
     s.limits = Limits(s.redis, s.pool)
     s.client = httpx.AsyncClient(limits=httpx.Limits(max_connections=500, max_keepalive_connections=100))
     s.publisher = tracing.Publisher(s.redis)
@@ -90,8 +92,8 @@ class Context:
         self.cache_state = "bypass"
         self.fallback = False
         self.prompt_name = self.prompt_version = None
-        self.route = request.headers.get("x-tomato-route", "default")
-        self.correlation = request.headers.get("x-correlation-id", "")[:100] or self.id
+        self.route = guardrails.safe_id(request.headers.get("x-tomato-route", "default"))
+        self.correlation = guardrails.safe_id(request.headers.get("x-correlation-id", "")) or self.id
         self.stream = False
         self.ttft_ms = None
         self.prompt_tokens = self.completion_tokens = self.cost = 0
@@ -149,12 +151,12 @@ class Context:
         """Settle the reservation with actual usage and write the durable ledger row."""
         prompt_tokens, completion_tokens = usage
         cost = model.cost_micro_inr(prompt_tokens, completion_tokens)
-        await self.s.limits.settle(self.team["id"], reservation, cost, prompt_tokens + completion_tokens)
         await self.s.pool.execute(
             "INSERT INTO usage_ledger (request_id, team_id, key_id, provider, model, kind, prompt_tokens, "
             "completion_tokens, cost_micro_inr, estimated) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
             self.id, self.team["id"], self.key["id"], model.provider, model.name, kind,
             prompt_tokens, completion_tokens, cost, estimated)
+        await self.s.limits.settle(self.team["id"], reservation, cost, prompt_tokens + completion_tokens)
         self.prompt_tokens += prompt_tokens
         self.completion_tokens += completion_tokens
         self.cost += cost
@@ -163,12 +165,62 @@ class Context:
 async def bill_embedding(ctx, tokens):
     """Embedding spend counts against the INR budget; its tokens are kept out of chat token totals."""
     cost = int(tokens * config.EMBEDDING_USD_PER_M * config.USD_INR)
-    await ctx.s.limits.settle(ctx.team["id"], "none", cost, 0)
     await ctx.s.pool.execute(
         "INSERT INTO usage_ledger (request_id, team_id, key_id, provider, model, kind, prompt_tokens, "
         "completion_tokens, cost_micro_inr) VALUES ($1,$2,$3,$4,$5,'embedding',$6,0,$7)",
         ctx.id, ctx.team["id"], ctx.key["id"], config.EMBEDDING_PROVIDER, config.EMBEDDING_MODEL, tokens, cost)
+    await ctx.s.limits.settle(ctx.team["id"], "none", cost, 0)
     ctx.cost += cost
+
+
+MAX_BODY_BYTES = int(config.env("MAX_BODY_BYTES", str(1_000_000)))
+
+
+def scrub(value):
+    """Postgres and JSON consumers reject NUL and lone surrogates."""
+    if isinstance(value, str):
+        return value.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, list):
+        return [scrub(v) for v in value]
+    if isinstance(value, dict):
+        return {scrub(k): scrub(v) for k, v in value.items()}
+    return value
+
+
+def check_body(body):
+    def need(ok, field):
+        if not ok:
+            raise GatewayError(400, "invalid_request_error", f"Invalid value for '{field}'")
+
+    def number(v, low, high, kind=(int, float)):
+        return isinstance(v, kind) and not isinstance(v, bool) and low <= v <= high
+
+    for field, low, high, kind in (("max_tokens", 1, 100_000, int), ("max_completion_tokens", 1, 100_000, int),
+                                   ("n", 1, 8, int), ("temperature", 0, 2, (int, float)), ("top_p", 0, 1, (int, float))):
+        need(body.get(field) is None or number(body[field], low, high, kind), field)
+    need(body.get("model") is None or isinstance(body["model"], str), "model")
+    need(body.get("stream") is None or isinstance(body["stream"], bool), "stream")
+    for field in ("stream_options", "response_format", "prompt"):
+        need(body.get(field) is None or isinstance(body[field], dict), field)
+    need(body.get("tools") is None or (isinstance(body["tools"], list)
+         and all(isinstance(t, dict) for t in body["tools"])), "tools")
+    stop = body.get("stop")
+    need(stop is None or isinstance(stop, str) or (isinstance(stop, list) and all(isinstance(x, str) for x in stop)), "stop")
+    ref = body.get("prompt")
+    if ref is not None:
+        need(isinstance(ref.get("name"), str), "prompt.name")
+        need(ref.get("version") is None or number(ref["version"], 1, 1_000_000, int), "prompt.version")
+        need(ref.get("variables") is None or isinstance(ref["variables"], dict), "prompt.variables")
+    fmt = (body.get("response_format") or {}).get("json_schema")
+    need(fmt is None or isinstance(fmt, dict), "response_format.json_schema")
+    need(fmt is None or fmt.get("schema") is None or isinstance(fmt["schema"], dict), "response_format.json_schema.schema")
+    for message in body.get("messages") if isinstance(body.get("messages"), list) else []:
+        calls = message.get("tool_calls") if isinstance(message, dict) else None
+        need(calls is None or (isinstance(calls, list) and all(
+            isinstance(c, dict) and isinstance(c.get("function"), dict) for c in calls)), "messages.tool_calls")
+        content = message.get("content") if isinstance(message, dict) else None
+        need(content is None or isinstance(content, str) or (isinstance(content, list) and all(
+            isinstance(p, dict) and isinstance(p.get("text", ""), str) for p in content)), "messages.content")
 
 
 def clean_messages(messages):
@@ -208,13 +260,18 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
             short = await s.limits.reserve(ctx.team, reservation, model.cost_micro_inr(estimate, out_tokens),
                                            estimate + out_tokens)
             if short:
+                await s.limits.breaker_release_probe(model.provider)
                 raise GatewayError(429, "budget_exceeded", f"Team budget exceeded ({short} budget)")
-            payload = upstream.shape_body(model, body, stream, max_tokens)
             call = upstream.open_stream if stream else upstream.complete
             began, attempted = time.perf_counter(), True
             try:
-                result = await ctx.timed(call(s.client, providers[model.provider], payload,
-                                              min(config.UPSTREAM_TIMEOUT_S, remaining)))
+                payload = upstream.shape_body(model, body, stream, max_tokens)
+                limit = min(config.UPSTREAM_TIMEOUT_S, remaining)
+                try:  # httpx timeouts are per read; this caps the whole attempt
+                    result = await ctx.timed(asyncio.wait_for(
+                        call(s.client, providers[model.provider], payload, limit), limit))
+                except asyncio.TimeoutError:
+                    raise upstream.UpstreamError(408, "upstream timeout")
             except upstream.UpstreamError as exc:
                 await s.limits.settle(ctx.team["id"], reservation, 0, 0)
                 last_error = exc
@@ -226,20 +283,23 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
                     return None
                 state = await s.limits.breaker_record(model.provider, False)
                 delay = exc.retry_after or config.BACKOFF_BASE_S * 2 ** number * (1 + random.random())
-                if (not exc.retryable or state == "open" or number + 1 >= attempts or delay > 2
+                # A hung provider would eat the deadline if retried, so a timeout moves straight on.
+                if (exc.status == 408 or not exc.retryable or state == "open" or number + 1 >= attempts or delay > 2
                         or time.monotonic() + delay >= deadline):
                     return None
                 await ctx.timed(asyncio.sleep(delay))
                 continue
             except BaseException:
+                await s.limits.breaker_release_probe(model.provider)
                 await s.limits.settle(ctx.team["id"], reservation, 0, 0)
                 raise
             took = round((time.perf_counter() - began) * 1000, 1)
             ctx.attempts.append({"provider": model.provider, "model": model.name, "status": 200, "error": None, "ms": took})
             ctx.model = model
             ctx.fallback = any(a["status"] != 200 and a["model"] != model.name for a in ctx.attempts) or bool(skipped)
-            await s.limits.breaker_record(model.provider, True)
-            await routing.record_latency(s.redis, model.name, took)
+            if not stream:  # a stream is judged when it ends
+                await s.limits.breaker_record(model.provider, True)
+            spawn(routing.record_latency(s.redis, model.name, took))
             return model, result, reservation, estimate
         return None
 
@@ -280,12 +340,17 @@ def usage_dict(prompt_tokens, completion_tokens):
 
 
 def normalise_tool_calls(calls, ids, with_index):
-    """Some providers omit ids or delta indexes, which OpenAI SDKs require."""
-    for position, call in enumerate(calls or []):
+    """Some providers omit ids or delta indexes, which OpenAI SDKs require. A delta that names a function
+    starts a new call; one without a name continues the previous call."""
+    for call in calls or []:
+        if not call.get("id"):
+            call.pop("id", None)
+        named = bool((call.get("function") or {}).get("name"))
         if with_index:
-            index = call.setdefault("index", position)
-            if (call.get("function") or {}).get("name"):
-                call["id"] = call.get("id") or ids.setdefault(index, "call_" + uuid.uuid4().hex[:24])
+            if "index" not in call:
+                call["index"] = len(ids) if named else max(ids, default=0)
+            if named:
+                call["id"] = ids[call["index"]] = call.get("id") or ids.get(call["index"]) or "call_" + uuid.uuid4().hex[:24]
                 call.setdefault("type", "function")
         else:
             call["id"] = call.get("id") or "call_" + uuid.uuid4().hex[:24]
@@ -351,11 +416,15 @@ async def handle(ctx, request):
     if wait:
         raise GatewayError(429, "rate_limit_exceeded", f"Rate limit of {ctx.key['rpm']} requests per minute reached",
                            headers={"Retry-After": str(wait)})
+    raw = await request.body()
+    if len(raw) > MAX_BODY_BYTES:
+        raise GatewayError(413, "invalid_request_error", "Request body is too large")
     try:
-        body = await request.json()
+        body = scrub(json.loads(raw))
         assert isinstance(body, dict)
     except Exception:
         raise GatewayError(400, "invalid_request_error", "Request body must be a JSON object")
+    check_body(body)
     ctx.stream = bool(body.get("stream"))
     messages = clean_messages(body.get("messages") or [])
 
@@ -370,7 +439,8 @@ async def handle(ctx, request):
     if not messages:
         raise GatewayError(400, "invalid_request_error", "'messages' is empty")
 
-    topic = guardrails.blocked_topic(messages, ctx.team["blocked_topics"])
+    supplied = [{"role": "user", "content": str(v)} for v in ((ref or {}).get("variables") or {}).values()]
+    topic = guardrails.blocked_topic(messages + supplied, ctx.team["blocked_topics"])
     messages, redactions = guardrails.redact_messages(messages)
     ctx.messages = messages
     if topic:
@@ -380,6 +450,10 @@ async def handle(ctx, request):
         raise GatewayError(429, "budget_exceeded", f"Team budget exceeded ({short} budget)")
 
     body = {**body, "messages": messages}
+    for field in ("tools", "tool_choice", "response_format", "stop"):
+        if body.get(field) is not None:
+            body[field], n = guardrails.redact_value(body[field])
+            redactions += n
     max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or config.DEFAULT_MAX_TOKENS
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
     policy = ctx.team["routes"].get(ctx.route, ctx.team["routing_policy"])
@@ -483,7 +557,9 @@ async def handle(ctx, request):
 
 async def maybe_store(ctx, scope_key, query, embedding, model_name, choices):
     choice = choices[0]
-    if choice["finish_reason"] == "stop" and choice["message"].get("content") and not choice["message"].get("tool_calls"):
+    content = choice["message"].get("content")
+    if (choice["finish_reason"] == "stop" and content and not choice["message"].get("tool_calls")
+            and not guardrails.redact(content)[1]):  # answers containing PII are never cached
         await cache.store(ctx.s.pool, ctx.team["id"], scope_key, query, embedding,
                           {"model": model_name, "choices": choices}, ctx.team["cache_ttl_s"])
 
@@ -499,73 +575,97 @@ def maybe_shadow(ctx, body):
         "messages": body["messages"]}, tracing.SHADOW_STREAM)
 
 
+class CleanupStreamingResponse(StreamingResponse):
+    def __init__(self, content, cleanup, **kwargs):
+        super().__init__(content, **kwargs)
+        self.cleanup = cleanup
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            spawn(self.cleanup())
+
+
 async def stream_response(ctx, candidates, body, chaos, max_tokens, include_usage, query, scope_key, embedding):
     model, stream, reservation, estimate = await call_with_fallback(ctx, candidates, body, chaos, True, max_tokens)
     ctx.ttft_ms = round(ctx.elapsed_ms(), 1)
-    text, finish, usage, settled = [], {"reason": None, "tools": False}, [None], [False]
+    text, finish, usage, settled = [], {"reason": None, "tools": False, "tool_chars": 0}, [None], []
 
-    async def settle(error=False):
-        if settled[0]:
-            return
-        settled[0] = True
+    async def bill(outcome):
         ctx.output = "".join(text)
-        await ctx.record(model, usage[0] or (estimate, len(ctx.output) // 4), usage[0] is None, reservation=reservation)
-        if error:
-            await ctx.s.limits.breaker_record(model.provider, False)
+        generated = len(ctx.output) + finish["tool_chars"]
+        await ctx.record(model, usage[0] or (estimate, generated // 4), usage[0] is None, reservation=reservation)
+        if outcome == "cancelled":
+            await ctx.s.limits.breaker_release_probe(model.provider)
+        else:
+            await ctx.s.limits.breaker_record(model.provider, outcome == "ok")
+
+    def settle(outcome="ok"):
+        """Billing runs exactly once, in its own task: client disconnects cannot cancel it half way."""
+        if not settled:
+            task = asyncio.create_task(bill(outcome))
+            _background.add(task)
+            task.add_done_callback(_background.discard)
+            settled.append(task)
+        return asyncio.shield(settled[0])
+
+    async def cleanup():
+        """Runs after every stream, however it ended (including before the first chunk was read)."""
+        try:
+            await settle("cancelled")
+        except Exception:
+            log.exception("billing failed for %s", ctx.id)
+        finally:
+            ctx.finish(499, "client_cancelled")  # no-op if already traced
+            await stream.close()
 
     async def events():
         ids, base = {}, {}
         try:
-            try:
-                source = stream.chunks().__aiter__()
-                while True:
-                    try:
-                        chunk = await ctx.timed(source.__anext__())
-                    except StopAsyncIteration:
-                        break
-                    found = usage_of(chunk) or usage_of(chunk.get("x_groq") or {})
-                    if found:
-                        usage[0] = found
-                    base = {"id": "chatcmpl-" + ctx.id[4:], "object": "chat.completion.chunk",
-                            "created": chunk.get("created") or int(time.time()), "model": model.name}
-                    choices = []
-                    for choice in chunk.get("choices") or []:
-                        delta = {k: v for k, v in (choice.get("delta") or {}).items()
-                                 if k in ("role", "content", "tool_calls", "refusal") and v is not None}
-                        normalise_tool_calls(delta.get("tool_calls"), ids, with_index=True)
-                        finish["tools"] |= bool(delta.get("tool_calls"))
-                        text.append(delta.get("content") or "")
-                        finish["reason"] = choice.get("finish_reason") or finish["reason"]
-                        choices.append({"index": choice.get("index", 0), "delta": delta,
-                                        "finish_reason": choice.get("finish_reason")})
-                    if choices:
-                        yield sse({**base, "choices": choices})
-            except (upstream.UpstreamError, ValueError) as exc:
-                await settle(error=True)
-                ctx.finish(502, "stream_interrupted")
-                yield sse({"error": {"message": "Provider failed mid-stream; the response is incomplete",
-                                     "type": "upstream_error", "code": "stream_interrupted"}})
-                return
-            await settle()
-            if embedding and scope_key and not finish["tools"]:
-                await maybe_store(ctx, scope_key, query, embedding, model.name,
-                                  [{"index": 0, "finish_reason": finish["reason"],
-                                    "message": {"role": "assistant", "content": ctx.output}}])
-            ctx.finish()
-            maybe_shadow(ctx, body)
-            if include_usage:
-                yield sse({**base, "choices": [], "usage": usage_dict(ctx.prompt_tokens, ctx.completion_tokens)})
-            yield "data: [DONE]\n\n"
-        finally:
-            # Client went away: still bill what was generated. Runs as its own task so cancellation cannot skip it.
-            async def cleanup():
-                await settle()
-                ctx.finish(499, "client_cancelled")
-                await stream.close()
-            spawn(cleanup())
+            source = stream.chunks().__aiter__()
+            while True:
+                try:
+                    chunk = await ctx.timed(source.__anext__())
+                except StopAsyncIteration:
+                    break
+                found = usage_of(chunk) or usage_of(chunk.get("x_groq") or {})
+                if found:
+                    usage[0] = found
+                base = {"id": "chatcmpl-" + ctx.id[4:], "object": "chat.completion.chunk",
+                        "created": chunk.get("created") or int(time.time()), "model": model.name}
+                choices = []
+                for choice in chunk.get("choices") or []:
+                    delta = {k: v for k, v in (choice.get("delta") or {}).items()
+                             if k in ("role", "content", "tool_calls", "refusal") and v is not None}
+                    normalise_tool_calls(delta.get("tool_calls"), ids, with_index=True)
+                    finish["tools"] |= bool(delta.get("tool_calls"))
+                    finish["tool_chars"] += len(json.dumps(delta["tool_calls"])) if delta.get("tool_calls") else 0
+                    text.append(delta.get("content") or "")
+                    finish["reason"] = choice.get("finish_reason") or finish["reason"]
+                    choices.append({"index": choice.get("index", 0), "delta": delta,
+                                    "finish_reason": choice.get("finish_reason")})
+                if choices:
+                    yield sse({**base, "choices": choices})
+        except (upstream.UpstreamError, ValueError) as exc:
+            await settle("error")
+            ctx.finish(502, "stream_interrupted")
+            yield sse({"error": {"message": "Provider failed mid-stream; the response is incomplete",
+                                 "type": "upstream_error", "code": "stream_interrupted"}})
+            return
+        await settle()
+        if embedding and scope_key and not finish["tools"]:
+            await maybe_store(ctx, scope_key, query, embedding, model.name,
+                              [{"index": 0, "finish_reason": finish["reason"],
+                                "message": {"role": "assistant", "content": ctx.output}}])
+        ctx.finish()
+        maybe_shadow(ctx, body)
+        if include_usage:
+            yield sse({**base, "choices": [], "usage": usage_dict(ctx.prompt_tokens, ctx.completion_tokens)})
+        yield "data: [DONE]\n\n"
 
-    return StreamingResponse(events(), media_type="text/event-stream",
-                             headers={**ctx.headers(), "cache-control": "no-cache"})
+    return CleanupStreamingResponse(events(), cleanup, media_type="text/event-stream",
+                                    headers={**ctx.headers(), "cache-control": "no-cache"})
 
 
 @app.get("/v1/models")
