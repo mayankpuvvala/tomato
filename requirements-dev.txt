@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8
+pgserver>=0.1.4
+fakeredis[lua]>=2.26
