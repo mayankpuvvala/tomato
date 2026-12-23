@@ -45,7 +45,14 @@ def content_words(text):
 _KEEP_S = {"news", "means", "goods", "glasses", "arms", "customs", "physics", "analysis", "series"}  # not plurals
 _LEADING = re.compile(
     r"^(?:(?:please|kindly|hi|hello|hey|can you|could you|would you)\s+)*"
-    r"(?:(?:what is|what are|whats|explain(?: to me)?|describe|tell me about|tell me|give me (?:details|information) (?:about|on))\s+)?")
+    r"(?:(?:i (?:want|need|would like) to know(?: about)?|can you explain|could you explain|what is|what are|whats|explain(?: to me)?|describe|tell me about|tell me|give me (?:details|information) (?:about|on))\s+)?")
+
+
+# "how do I X", "how can I X" and "what are the steps to X" ask for the same instructions.
+_HOW_TO = re.compile(r"^(?:(?:please|hi|hello|hey)\s+)*(?:how (?:do|can) i|what is the (?:way|process) to|"
+                     r"what are the steps to)\s+")
+# "do you offer X" and "are X available"
+_AVAILABLE = re.compile(r"^(?:do you (?:offer|have) (.+)|(?:is|are) (.+) available)$")
 
 
 def canonical(text):
@@ -59,7 +66,9 @@ def canonical(text):
     text = re.sub(r"^\s*((?:for|in|on|at) [^,?.!]+),\s*([^,]+?)[?.!\s]*$", r"\2 \1", text)
     # Split on spaces and trim sentence punctuation only: \w would drop Hindi vowel signs and "C++" / "C#".
     text = " ".join(t for t in (w.strip(".,!?;:\"'()[]{}\u2026\u0964") for w in text.split()) if t)
+    text = _HOW_TO.sub("how to ", text)
     text = _LEADING.sub("", text)
+    text = _AVAILABLE.sub(lambda m: "offer " + (m.group(1) or m.group(2)), text)
     text = re.sub(r"^how (?:(?:does|do) )?(.+) works?$", r"\1", text)
     text = re.sub(r"\s+please$", "", text)
     words = [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") and w not in _KEEP_S else w
@@ -80,6 +89,8 @@ _QUESTION = re.compile(r"\b(how (?:much|many|long|far|often|old)|what|why|when|w
 _NEGATION = re.compile(r"\b(?:not|no|never|without|cannot|none|neither|nor)\b|n't\b")
 _NUMBER = re.compile(r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|hundred|thousand|"
                      r"first|second|third|half|double|single|twice|once)\b")
+# "non-vegetarian", "last year": one extra word that turns the question into another one
+_SHIFT = re.compile(r"\b(?:non|last|next|previous|old|new)\b")
 _DIRECTION = {"from", "into", "than", "before", "after", "under", "over", "without", "vs", "versus", "until", "since"}
 _GENERIC = {"process", "procedure", "step", "way", "method", "system", "policy", "possible", "detail"}
 _FRAMING = {"a", "an", "the", "what", "how", "why", "when", "where", "which", "who", "is", "are", "do", "does", "can",
@@ -124,7 +135,7 @@ def may_match(a, b):
     if all(distance):
         return distance[0] == distance[1]
     low = [t.lower().replace("'s", "") for t in originals]
-    for pattern in (_QUESTION, _NEGATION, _NUMBER):
+    for pattern in (_QUESTION, _NEGATION, _NUMBER, _SHIFT):
         if set(pattern.findall(low[0])) != set(pattern.findall(low[1])):
             return False
     words = [re.findall(r"[a-z]+(?:[+#]+)?", t) for t in low]
@@ -183,6 +194,9 @@ def _vector(values):
     return "[" + ",".join(f"{v:.6f}" for v in values) + "]"
 
 
+EXACT_SLACK = 0.12
+
+
 async def lookup(pool, team_id, scope_key, query, embedding, threshold):
     """Returns (response, None) for a certain hit, else (None, candidate) where candidate is the closest
     (stored_query, response) that a model may confirm, or None."""
@@ -190,12 +204,13 @@ async def lookup(pool, team_id, scope_key, query, embedding, threshold):
         "SELECT query, response, 1 - (embedding <=> $3::vector) AS similarity FROM semantic_cache "
         "WHERE team_id=$1 AND scope=$2 AND expires_at > now() ORDER BY embedding <=> $3::vector LIMIT 5",
         team_id, scope_key, _vector(embedding))
-    close = [row for row in rows if row["similarity"] >= threshold - 1e-6]
-    for row in close:
-        if same_question(query, row["query"]):
+    # The same words apart from framing need less help from the embedding: short questions that differ only in
+    # framing can score well under the threshold.
+    for row in rows:
+        if row["similarity"] >= threshold - EXACT_SLACK and same_question(query, row["query"]):
             return row["response"], None
-    for row in close:
-        if may_match(query, row["query"]):
+    for row in rows:
+        if row["similarity"] >= threshold - 1e-6 and may_match(query, row["query"]):
             return None, (row["query"], row["response"])
     return None, None
 

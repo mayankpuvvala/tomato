@@ -14,10 +14,10 @@ async def _init(conn):
     await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
 
 
-async def connect(size=20, migrate=True, reset=None):
+async def connect(size=20, migrate=True, reset=None, min_size=1):
     if migrate:
         await run_migrations()
-    return await asyncpg.create_pool(config.DATABASE_URL, min_size=1, max_size=size, init=_init, reset=reset)
+    return await asyncpg.create_pool(config.DATABASE_URL, min_size=min_size, max_size=size, init=_init, reset=reset)
 
 
 async def run_migrations():

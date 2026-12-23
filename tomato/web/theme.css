@@ -16,6 +16,7 @@
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 15%);
   --ring: oklch(0.552 0.016 285.938);
+  --field: oklch(1 0 0 / 3%);
   --sidebar: oklch(0.175 0.006 285.885);
 
   --brand: oklch(0.68 0.19 28);
@@ -46,6 +47,7 @@
   --border: oklch(0.92 0.004 286.32);
   --input: oklch(0.88 0.004 286.32);
   --ring: oklch(0.705 0.015 286.067);
+  --field: oklch(1 0 0);
   --sidebar: oklch(0.975 0 0);
 
   --brand: oklch(0.56 0.2 28);
