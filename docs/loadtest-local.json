@@ -1,0 +1,27 @@
+{
+  "concurrency": 50,
+  "requests": 500,
+  "provider_delay_ms": 100,
+  "errors": 0,
+  "throughput_rps": 56.5,
+  "gateway_reported_overhead_ms": {
+    "p50": 233.9,
+    "p95": 399.2,
+    "p99": 471.4
+  },
+  "ttfb_ms_direct_to_mock": {
+    "p50": 358.2,
+    "p95": 1374.8
+  },
+  "ttfb_ms_through_gateway": {
+    "p50": 573.8,
+    "p95": 1932.7
+  },
+  "added_ttfb_ms": {
+    "p50": 215.7,
+    "p95": 557.9
+  },
+  "total_ms_through_gateway_p95": 2033.1,
+  "mean_total_ms": 859.7,
+  "host": "Windows AMD64, 8 logical CPUs, Python 3.12.13"
+}

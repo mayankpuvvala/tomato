@@ -1,0 +1,63 @@
+x-app: &app
+  build: .
+  image: tomato-ai-platform
+  env_file: [{path: .env, required: false}]
+  environment: &env
+    DATABASE_URL: postgresql://tomato:tomato@postgres:5432/tomato
+    REDIS_URL: redis://redis:6379/0
+    ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+    INTERNAL_API_KEY: ${INTERNAL_API_KEY:?set INTERNAL_API_KEY in .env}
+    ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
+    GATEWAY_URL: http://gateway:8000
+  depends_on:
+    postgres: {condition: service_healthy}
+    redis: {condition: service_healthy}
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment: {POSTGRES_USER: tomato, POSTGRES_PASSWORD: tomato, POSTGRES_DB: tomato}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U tomato"], interval: 2s, retries: 30}
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redisdata:/data]
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30}
+  gateway:
+    <<: *app
+    command: ["python", "-m", "tomato.gateway"]
+    ports: ["8000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 3s
+      retries: 30
+  control:
+    <<: *app
+    command: ["python", "-m", "tomato.control"]
+    ports: ["8001:8001"]
+  trace-worker:
+    <<: *app
+    command: ["python", "-m", "tomato.workers.trace"]
+  eval-worker:
+    <<: *app
+    command: ["python", "-m", "tomato.workers.evals"]
+    depends_on:
+      gateway: {condition: service_healthy}
+  refund-agent:
+    <<: *app
+    command: ["python", "-m", "tomato.agent"]
+    environment:
+      <<: *env
+      AGENT_API_KEY: ${AGENT_API_KEY:-}
+    ports: ["8002:8002"]
+  mock-providers:   # load tests and CI only: docker compose --profile mock up
+    <<: *app
+    profiles: [mock]
+    command: ["python", "-c", "import uvicorn;uvicorn.run('tomato.mockprovider:app',host='0.0.0.0',port=8100,log_level='warning')"]
+    ports: ["8100:8100"]
+
+volumes:
+  pgdata:
+  redisdata:

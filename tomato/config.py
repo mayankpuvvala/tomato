@@ -20,7 +20,7 @@ INTERNAL_API_KEY = env("INTERNAL_API_KEY", "")  # key the eval/shadow worker use
 GATEWAY_URL = env("GATEWAY_URL", "http://localhost:8000")
 
 USD_INR = float(env("USD_INR", "85"))
-UPSTREAM_TIMEOUT_S = float(env("UPSTREAM_TIMEOUT_S", "30"))
+UPSTREAM_TIMEOUT_S = float(env("UPSTREAM_TIMEOUT_S", "20"))
 REQUEST_DEADLINE_S = float(env("REQUEST_DEADLINE_S", "60"))
 MAX_ATTEMPTS_PER_PROVIDER = int(env("MAX_ATTEMPTS_PER_PROVIDER", "2"))
 BACKOFF_BASE_S = float(env("BACKOFF_BASE_S", "0.2"))

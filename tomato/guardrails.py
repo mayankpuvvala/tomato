@@ -5,17 +5,18 @@ import re
 import jsonschema
 
 _DEVANAGARI = str.maketrans("०१२३४५६७८९", "0123456789")
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Bounded and anchored at the start of the local part, so long inputs cannot cause quadratic matching.
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,254}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}")
 # Order matters: e-mail first, then Aadhaar (12 digits) before phone (10 digits).
 _PATTERNS = [
     ("EMAIL", _EMAIL),
     ("PAN", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}[0-9]{4}[A-Za-z](?![A-Za-z0-9])")),
-    ("AADHAAR", re.compile(r"(?<![\d+])[2-9]\d{3}([ -]?)\d{4}\1\d{4}(?!\d)")),
+    ("AADHAAR", re.compile(r"(?<![\d+])[2-9]\d{3}[\s.-]{0,2}\d{4}[\s.-]{0,2}\d{4}(?!\d)")),
     ("PHONE", re.compile(
-        r"(?<![\w])(?:(?:\+|00)91[\s.-]?|0)?\(?[6-9]\d{4}\)?[\s.-]?\d{5}(?!\d)"          # Indian mobile
-        r"|(?<![\w])(?:(?:\+|00)91[\s.-]?|0)?[6-9]\d{2}[\s.-]\d{3}[\s.-]\d{4}(?!\d)"     # 3-3-4 grouping
-        r"|(?<![\w])\+\d{1,3}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,4}(?!\d)"    # international
-        r"|(?<![\w])\(\d{3}\)\s?\d{3}[\s.-]\d{4}(?!\d)")),
+        # Indian mobile: ten digits starting 6-9, separated any way people type them
+        r"(?<!\w)(?<!\d\.)(?:(?:\+|00)91[\s.-]{0,2}|0)?\(?[6-9](?:\)?[\s.-]{0,2}\d){9}(?!\d)"
+        r"|(?<!\w)\+\d{1,3}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,4}(?!\d)"   # international
+        r"|(?<!\w)\(\d{3}\)\s?\d{3}[\s.-]\d{4}(?!\d)")),
 ]
 # Hindi: a run of 10 or more spoken digits ("नौ आठ सात ...") is treated as a phone number.
 _HI_WORD = "(?:शून्य|एक|दो|तीन|चार|पांच|पाँच|छह|छः|सात|आठ|नौ)"
@@ -28,10 +29,13 @@ def redact(text: str):
         return text, 0
     normalised = text.translate(_DEVANAGARI)  # same length, so spans map onto the original
     spans = []
+    taken = bytearray(len(normalised))  # positions already claimed; keeps the whole pass linear
     for label, pattern in _PATTERNS:
         for match in pattern.finditer(normalised):
-            if not any(match.start() < end and start < match.end() for start, end, _ in spans):
-                spans.append((match.start(), match.end(), label))
+            start, end = match.span()
+            if not any(taken[start:end]):
+                taken[start:end] = b"\x01" * (end - start)
+                spans.append((start, end, label))
     for match in _HI_SPOKEN.finditer(normalised):
         spans.append((match.start(), match.start() + len(match.group().rstrip(" ,-")), "PHONE"))
     if not spans:
@@ -44,6 +48,15 @@ def redact(text: str):
             last = end
     out.append(text[last:])
     return "".join(out), len(spans)
+
+
+_UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+
+
+def safe_id(value):
+    """For correlation ids and route names: redact PII but leave UUIDs searchable."""
+    value = (value or "")[:100]
+    return value if _UUID.search(value) else redact(value)[0]
 
 
 def redact_value(value):
@@ -59,10 +72,34 @@ def redact_value(value):
             if key == "extra_content":  # opaque provider signature; rewriting it breaks the tool round trip
                 out[key] = item
                 continue
-            out[key], n = redact_value(item)
+            out[key], n = _redact_arguments(item) if key == "arguments" else redact_value(item)
             total += n
         return out, total
     return value, 0
+
+
+def _redact_arguments(text):
+    """Tool arguments are JSON in a string: redact the parsed values so the result stays valid JSON."""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return redact_value(text)
+
+    def walk(value):
+        if isinstance(value, dict):
+            return {walk(k): walk(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        if isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool)):
+            clean, n = redact(str(value))
+            if n:
+                found.append(n)
+                return clean
+        return value
+
+    found = []
+    clean = walk(parsed)
+    return (json.dumps(clean), sum(found)) if found else (text, 0)
 
 
 def redact_messages(messages):

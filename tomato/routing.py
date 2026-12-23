@@ -1,7 +1,10 @@
 """Orders candidate models for a request according to the team's policy."""
 import hashlib
+import time
 
 from . import config
+
+_quality = [0.0, {}]  # [expires_at, scores]
 
 POLICIES = ("cheapest", "fastest", "best_quality")
 
@@ -10,7 +13,10 @@ async def observed(redis, pool):
     """Live latency (Redis EWMA) and evaluated quality (eval runs)."""
     names = list(config.MODELS)
     latency = await redis.mget([f"lat:{n}" for n in names])
-    quality = {r["model"]: r["quality"] for r in await pool.fetch("SELECT model, quality FROM model_scores")}
+    if time.monotonic() >= _quality[0]:
+        rows = await pool.fetch("SELECT model, quality FROM model_scores")
+        _quality[:] = [time.monotonic() + config.AUTH_CACHE_S, {r["model"]: r["quality"] for r in rows}]
+    quality = _quality[1]
     return {n: float(v) for n, v in zip(names, latency) if v}, quality
 
 

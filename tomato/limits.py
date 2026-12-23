@@ -53,8 +53,18 @@ if v then
   redis.call('HDEL', KEYS[2], ARGV[1])
   redis.call('ZREM', KEYS[3], ARGV[1])
 end
-redis.call('HINCRBY', KEYS[1], 'cost', ARGV[2])
-redis.call('HINCRBY', KEYS[1], 'tokens', ARGV[3])
+-- After a flush the totals are rebuilt from the ledger (already written), so do not start them from zero here.
+if redis.call('HEXISTS', KEYS[1], 'loaded') == 1 then
+  redis.call('HINCRBY', KEYS[1], 'cost', ARGV[2])
+  redis.call('HINCRBY', KEYS[1], 'tokens', ARGV[3])
+end
+return 1
+"""
+
+_INIT = """
+if redis.call('HSETNX', KEYS[1], 'loaded', 1) == 1 then
+  redis.call('HSET', KEYS[1], 'cost', ARGV[1], 'tokens', ARGV[2])
+end
 return 1
 """
 
@@ -98,7 +108,6 @@ def period():
 class Limits:
     def __init__(self, redis, pool):
         self.redis, self.pool = redis, pool
-        self._loaded = set()
 
     async def check_rate(self, key_id, rpm, request_id):
         """Returns seconds to wait, or None if the request is allowed."""
@@ -112,16 +121,13 @@ class Limits:
     async def _load(self, team_id):
         """After a Redis flush or restart, rebuild this month's spend from the durable ledger."""
         key = self._keys(team_id)[0]
-        if (key in self._loaded and await self.redis.exists(key)) or await self.redis.hexists(key, "cost"):
-            self._loaded.add(key)
+        if await self.redis.hexists(key, "loaded"):
             return
         row = await self.pool.fetchrow(
             "SELECT COALESCE(SUM(cost_micro_inr),0) c, COALESCE(SUM(prompt_tokens+completion_tokens) FILTER (WHERE kind<>'embedding'),0) t "
             "FROM usage_ledger WHERE team_id=$1 AND created_at >= date_trunc('month', now(), 'UTC')",
             team_id)
-        await self.redis.hsetnx(key, "cost", int(row["c"]))
-        await self.redis.hsetnx(key, "tokens", int(row["t"]))
-        self._loaded.add(key)
+        await self.redis.eval(_INIT, 1, key, int(row["c"]), int(row["t"]))
 
     @staticmethod
     def cost_limit(team):

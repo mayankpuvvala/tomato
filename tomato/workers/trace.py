@@ -6,6 +6,7 @@ import logging
 import os
 from datetime import datetime, timezone
 
+import asyncpg
 import redis.asyncio as redis_async
 
 from .. import config, db, tracing
@@ -51,8 +52,8 @@ async def main():
             for entry_id, fields in entries:
                 try:
                     await write(pool, json.loads(fields["data"]))
-                except (KeyError, ValueError, TypeError):
-                    log.error("discarding malformed event %s", entry_id)
+                except (KeyError, ValueError, TypeError, asyncpg.DataError, asyncpg.IntegrityConstraintViolationError):
+                    log.error("discarding unwritable event %s", entry_id)  # otherwise it blocks the queue forever
                 await redis.xack(tracing.TRACE_STREAM, GROUP, entry_id)
         except Exception as exc:  # database or Redis down: events stay pending and are retried
             log.warning("trace worker retrying: %s", type(exc).__name__)
