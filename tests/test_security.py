@@ -1,6 +1,7 @@
 """Security fixes and QA fixes, asserted only through what a caller (or a provider) can observe."""
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
@@ -81,28 +82,36 @@ def test_local_defs_ref_still_works(stack, key):
     assert_error(with_schema(stack, key, schema, '{"count": "three"}'), 422, "schema_validation_failed")
 
 
+EVIL = "^(a|a?)+$"
+EVIL_REPLY = json.dumps({"s": "a" * 5000 + "!", "a" * 5000 + "!": 1})
+
+
 @pytest.mark.parametrize("schema", [
-    {"type": "object", "properties": {"s": {"type": "string", "pattern": "^a+$"}}},
-    {"type": "object", "patternProperties": {"^c": {"type": "integer"}}},
-    {"type": "object", "$defs": {"s": {"pattern": "^a$"}}, "properties": {"count": {"$ref": "#/$defs/s"}}},
-    {"anyOf": [{"type": "object"}, {"pattern": "x"}]},
-], ids=["pattern", "patternProperties", "in-defs", "in-anyOf"])
-def test_regex_keywords_rejected(stack, key, schema):
-    response = with_schema(stack, key, schema)
-    assert_error(response, 422, "schema_validation_failed")
-    assert "not supported" in response.json()["error"]["message"]
+    {"type": "object", "properties": {"s": {"type": "string", "pattern": EVIL}}},
+    {"type": "object", "patternProperties": {EVIL: {"type": "integer"}}, "additionalProperties": False},
+    {"type": "object", "$defs": {"s": {"pattern": EVIL}}, "properties": {"s": {"$ref": "#/$defs/s"}}},
+    {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+     "properties": {"s": {"$ref": "#/$defs/s"}}, "$defs": {"s": {"pattern": EVIL}}},
+    {"$ref": "#/default", "default": {"type": "object", "properties": {"s": {"pattern": EVIL}}}},
+], ids=["pattern", "patternProperties", "in-defs", "with-$schema", "smuggled"])
+def test_catastrophic_regex_cannot_stall_the_gateway(stack, key, schema):
+    started = time.perf_counter()
+    response = with_schema(stack, key, schema, EVIL_REPLY)
+    assert time.perf_counter() - started < 5
+    assert response.status_code in (200, 422), response.text
 
 
-@pytest.mark.parametrize("holder", ["default", "const", "examples", "enum"])
-def test_regex_cannot_be_smuggled_through_a_ref_into_a_data_keyword(stack, key, holder):
-    target = {"type": "object", "properties": {"s": {"type": "string", "pattern": "^a+$"}}}
-    wrapped = [target] if holder in ("examples", "enum") else target
-    ref = f"#/{holder}/0" if holder in ("examples", "enum") else f"#/{holder}"
-    response = with_schema(stack, key, {"$ref": ref, holder: wrapped}, '{"s": "bbb"}')
-    assert_error(response, 422, "schema_validation_failed")
-    message = response.json()["error"]["message"]
-    # "does not match '^a+$'" here would mean the caller's regex was executed by the gateway
-    assert "does not match" not in message, message
+@pytest.mark.parametrize("schema", [
+    {"type": "object", "properties": {"s": {"pattern": "("}}},
+    {"type": "object", "properties": {"s": {"pattern": "a" * 600}}},
+    {"$schema": "https://json-schema.org/draft/2020-12/schema", "$dynamicAnchor": "meta", "properties":
+     {"s": {"$ref": "https://json-schema.org/draft/2020-12/schema"}, "t": {"pattern": "a"}}},
+    {"type": "object", "properties": {"s": {"$schema": "http://json-schema.org/draft-07/schema#", "pattern": "a"}}},
+    {"type": "object", "patternProperties": {"^c": {}}, "unevaluatedProperties": False},
+], ids=["broken", "too-long", "metaschema-ref", "nested-$schema", "unevaluated"])
+def test_unsupported_schema_is_refused_before_any_provider_call(stack, key, schema):
+    assert_error(with_schema(stack, key, schema), 400, "invalid_schema")
+    assert provider_calls(stack) == []
 
 
 @pytest.mark.parametrize("name", ["pattern", "patternProperties"])

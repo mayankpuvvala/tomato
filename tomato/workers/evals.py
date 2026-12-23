@@ -47,6 +47,7 @@ async def run_eval(pool, client, run):
     for version in run["versions"]:
         for model in run["models"]:
             passed, latencies, cost, errors = 0, [], 0.0, 0
+            schema_cases = schema_ok = 0
             cases = run["snapshot"]["cases"]
             for index, case in enumerate(cases):
                 body = {"model": model, "temperature": 0, "messages": [],
@@ -55,6 +56,7 @@ async def run_eval(pool, client, run):
                     body["messages"] = [{"role": "user", "content": case["input"]}]
                 output = latency = spent = error = None
                 ok = False
+                schema_case = case.get("match") == "json_schema"
                 try:
                     output, latency, spent = await ask(client, body)
                     ok = grade(case, output)
@@ -63,14 +65,19 @@ async def run_eval(pool, client, run):
                 except Exception as exc:
                     error, errors = str(exc)[:300], errors + 1
                 passed += ok
+                # For these cases passing is exactly "the output satisfies the schema"; a failed call counts against it.
+                schema_valid = ok if schema_case else None
+                schema_cases += schema_case
+                schema_ok += bool(schema_valid)
                 await pool.execute(
-                    "INSERT INTO eval_results (run_id, case_index, version, model, output, passed, latency_ms, cost_inr, error) "
-                    "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)", run["id"], index, version, model,
-                    guardrails.redact(output)[0] if output else output, ok, latency, spent, error)
+                    "INSERT INTO eval_results (run_id, case_index, version, model, output, passed, latency_ms, cost_inr, "
+                    "error, schema_valid) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", run["id"], index, version, model,
+                    guardrails.redact(output)[0] if output else output, ok, latency, spent, error, schema_valid)
             summary.append({"version": version, "model": model, "cases": len(cases),
                             "accuracy": passed / len(cases) if cases else 0,
                             "avg_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
-                            "cost_inr": round(cost, 6), "errors": errors})
+                            "cost_inr": round(cost, 6), "errors": errors, "schema_cases": schema_cases,
+                            "schema_compliance": schema_ok / schema_cases if schema_cases else None})
     return summary
 
 
@@ -155,7 +162,7 @@ async def main():
     if not config.INTERNAL_API_KEY:
         raise SystemExit("INTERNAL_API_KEY must be set")
     pool = await db.connect(size=5)
-    redis = redis_async.from_url(config.REDIS_URL, decode_responses=True)
+    redis = redis_async.from_url(config.TRACE_REDIS_URL, decode_responses=True)
     async with httpx.AsyncClient() as client:
         await asyncio.gather(eval_loop(pool, client), shadow_loop(pool, client, redis))
 

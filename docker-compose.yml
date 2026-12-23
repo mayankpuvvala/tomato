@@ -52,6 +52,10 @@ services:
       <<: *env
       AGENT_API_KEY: ${AGENT_API_KEY:-}
     ports: ["8002:8002"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8002/healthz')"]
+      interval: 3s
+      retries: 30
   mock-providers:   # load tests and CI only: docker compose --profile mock up
     <<: *app
     profiles: [mock]

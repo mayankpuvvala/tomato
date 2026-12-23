@@ -98,6 +98,9 @@ return state
 """
 
 
+EVAL_POOL = "eval-pool"
+
+
 def _now_ms():
     return int(time.time() * 1000)
 
@@ -124,15 +127,22 @@ class Limits:
         key = self._keys(team_id)[0]
         if await self.redis.hexists(key, "loaded"):
             return
+        # EVAL_POOL is every eval- team together
+        where, args = ("team_id IN (SELECT id FROM teams WHERE name LIKE 'eval-%')", ()) if team_id == EVAL_POOL \
+            else ("team_id=$1", (team_id,))
         row = await self.pool.fetchrow(
             "SELECT COALESCE(SUM(cost_micro_inr),0) c, COALESCE(SUM(prompt_tokens+completion_tokens) FILTER (WHERE kind<>'embedding'),0) t "
-            "FROM usage_ledger WHERE team_id=$1 AND created_at >= date_trunc('month', now(), 'UTC')",
-            team_id)
+            f"FROM usage_ledger WHERE {where} AND created_at >= date_trunc('month', now(), 'UTC')", *args)
         await self.redis.eval(_INIT, 1, key, int(row["c"]), int(row["t"]))
 
     @staticmethod
     def cost_limit(team):
         return int(float(team["budget_inr"]) * 1_000_000)
+
+    @staticmethod
+    def _pooled(team):
+        """Whether the platform-wide eval ceiling applies to this team."""
+        return config.EVAL_TOTAL_BUDGET_INR is not None and team["name"].startswith("eval-")
 
     async def exhausted(self, team):
         key = self._keys(team["id"])[0]
@@ -144,21 +154,37 @@ class Limits:
             return "inr"
         if team["token_budget"] is not None and int(tokens or 0) >= team["token_budget"]:
             return "tokens"
+        if self._pooled(team):
+            await self._load(EVAL_POOL)
+            spent = await self.redis.hget(self._keys(EVAL_POOL)[0], "cost")
+            if int(spent or 0) >= int(config.EVAL_TOTAL_BUDGET_INR * 1_000_000):
+                return "inr"
         return None
+
+    async def _reserve(self, team_id, reservation_id, cost, tokens, cost_limit, token_limit):
+        while True:
+            result = await self.redis.eval(
+                _RESERVE, 3, *self._keys(team_id), int(time.time()), config.RESERVATION_TTL_S,
+                reservation_id, cost, tokens, cost_limit, token_limit)
+            if result != "unloaded":
+                return None if result == "ok" else result
+            await self._load(team_id)
 
     async def reserve(self, team, reservation_id, cost, tokens):
         """Returns None on success, else which budget is exhausted ('inr' or 'tokens')."""
         token_limit = -1 if team["token_budget"] is None else team["token_budget"]
-        while True:
-            result = await self.redis.eval(
-                _RESERVE, 3, *self._keys(team["id"]), int(time.time()), config.RESERVATION_TTL_S,
-                reservation_id, cost, tokens, self.cost_limit(team), token_limit)
-            if result != "unloaded":
-                return None if result == "ok" else result
-            await self._load(team["id"])
+        short = await self._reserve(team["id"], reservation_id, cost, tokens, self.cost_limit(team), token_limit)
+        if not short and self._pooled(team):
+            short = await self._reserve(EVAL_POOL, reservation_id, cost, tokens,
+                                        int(config.EVAL_TOTAL_BUDGET_INR * 1_000_000), -1)
+            if short:
+                await self.redis.eval(_SETTLE, 3, *self._keys(team["id"]), reservation_id, 0, 0)
+        return short
 
-    async def settle(self, team_id, reservation_id, cost, tokens):
-        await self.redis.eval(_SETTLE, 3, *self._keys(team_id), reservation_id, cost, tokens)
+    async def settle(self, team, reservation_id, cost, tokens):
+        await self.redis.eval(_SETTLE, 3, *self._keys(team["id"]), reservation_id, cost, tokens)
+        if self._pooled(team):
+            await self.redis.eval(_SETTLE, 3, *self._keys(EVAL_POOL), reservation_id, cost, tokens)
 
     async def breaker_allow(self, provider):
         """'closed' or 'probe' means go; 'open' means skip."""

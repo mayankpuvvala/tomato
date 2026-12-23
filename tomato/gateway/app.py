@@ -5,6 +5,7 @@ import json
 import logging
 import random
 import secrets
+import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -20,6 +21,11 @@ from ..bodylimit import BodyLimit
 from ..limits import Limits
 
 log = logging.getLogger("tomato.gateway")
+request_log = logging.getLogger("tomato.request")  # one JSON line per request: ids, status, timing; no content
+if not request_log.handlers:
+    request_log.addHandler(logging.StreamHandler(sys.stdout))
+    request_log.setLevel(logging.INFO)
+    request_log.propagate = False
 _background = set()
 MAX_BODY_BYTES = int(config.env("MAX_BODY_BYTES", str(1_000_000)))
 MAX_OUTPUT_TOKENS = int(config.env("MAX_OUTPUT_TOKENS", "4096"))
@@ -58,7 +64,11 @@ async def lifespan(app):
         config.REDIS_URL, decode_responses=True, max_connections=int(config.env("REDIS_POOL", "200")), timeout=5))
     s.limits = Limits(s.redis, s.pool)
     s.client = httpx.AsyncClient(limits=httpx.Limits(max_connections=500, max_keepalive_connections=100))
-    s.publisher = tracing.Publisher(s.redis)
+    s.trace_redis = s.redis
+    if config.TRACE_REDIS_URL != config.REDIS_URL:  # an outage of the queue must not reach limits and budgets
+        s.trace_redis = redis_async.Redis.from_url(config.TRACE_REDIS_URL, decode_responses=True,
+                                                   socket_timeout=2, socket_connect_timeout=2)
+    s.publisher = tracing.Publisher(s.trace_redis)
     s.publisher.start()
     s.auth_cache = {}
     s.metrics = {"requests": 0, "errors": 0, "cache_hits": 0, "cache_lookups": 0, "fallbacks": 0}
@@ -66,6 +76,8 @@ async def lifespan(app):
     await s.publisher.stop()
     await s.client.aclose()
     await s.redis.aclose()
+    if s.trace_redis is not s.redis:
+        await s.trace_redis.aclose()
     await s.pool.close()
 
 
@@ -107,7 +119,7 @@ class Context:
         self.cache_state = "bypass"
         self.fallback = False
         self.prompt_name = self.prompt_version = None
-        self.route = guardrails.safe_id(request.headers.get("x-tomato-route", "default"))
+        self.route = guardrails.safe_id(request.headers.get("x-tomato-route", "default"), generated_ok=False)
         self.correlation = guardrails.safe_id(request.headers.get("x-correlation-id", "")) or self.id
         self.stream = False
         self.ttft_ms = None
@@ -148,6 +160,14 @@ class Context:
         m["requests"] += 1
         m["errors"] += status >= 500
         m["fallbacks"] += self.fallback
+        if config.REQUEST_LOG:
+            request_log.info(json.dumps({
+                "ts": round(time.time(), 3), "request_id": self.id, "correlation_id": self.correlation,
+                "team_id": self.team and self.team["id"], "key_id": self.key and self.key["id"], "route": self.route,
+                "status": status, "error_type": error_type, "latency_ms": round(self.elapsed_ms(), 1),
+                "overhead_ms": round(self.overhead_ms(), 1), "provider": self.model and self.model.provider,
+                "model": self.model and self.model.name, "cache": self.cache_state, "fallback": self.fallback,
+                "stream": self.stream}))
         preview = " | ".join(guardrails.redact(guardrails.text_of(x.get("content")))[0]
                              for x in self.messages if x.get("role") in ("user", "tool"))
         output = guardrails.redact(self.output)[0]
@@ -164,31 +184,29 @@ class Context:
             "status": status, "error_type": error_type, "stream": self.stream, "variant": self.variant,
             "input_preview": preview[:500], "output_preview": output[:500], "created_at": time.time()})
 
-    async def record(self, model, usage, estimated, kind="chat", reservation=None):
-        """Settle the reservation with actual usage and write the durable ledger row."""
-        prompt_tokens, completion_tokens = usage
+    async def ledger(self, model, prompt_tokens, completion_tokens, kind, reservation, estimated):
+        """Write the durable ledger row and settle the reservation. Returns the cost in micro-INR."""
         cost = model.cost_micro_inr(prompt_tokens, completion_tokens)
         await self.s.pool.execute(
             "INSERT INTO usage_ledger (request_id, team_id, key_id, provider, model, kind, prompt_tokens, "
             "completion_tokens, cost_micro_inr, estimated) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
             self.id, self.team["id"], self.key["id"], model.provider, model.name, kind,
             prompt_tokens, completion_tokens, cost, estimated)
-        await self.s.limits.settle(self.team["id"], reservation, cost, prompt_tokens + completion_tokens)
-        self.prompt_tokens += prompt_tokens
-        self.completion_tokens += completion_tokens
         self.cost += cost
+        await self.s.limits.settle(self.team, reservation, cost, prompt_tokens + completion_tokens)
+        return cost
+
+    async def record(self, model, usage, estimated, kind="chat", reservation=None):
+        """Bill a call that produced the client's answer, with its actual usage."""
+        prompt_tokens, completion_tokens = usage
+        self.prompt_tokens += prompt_tokens  # counted first: the client is told them even if settling fails
+        self.completion_tokens += completion_tokens
+        await self.ledger(model, prompt_tokens, completion_tokens, kind, reservation, estimated)
 
     async def record_timeout(self, model, prompt_tokens, completion_tokens, kind, reservation):
         """The provider may still charge for an attempt we gave up on, so the reserved estimate is billed.
         It is not added to the token counts returned to the client, which describe the answer it got."""
-        cost = model.cost_micro_inr(prompt_tokens, completion_tokens)
-        await self.s.pool.execute(
-            "INSERT INTO usage_ledger (request_id, team_id, key_id, provider, model, kind, prompt_tokens, "
-            "completion_tokens, cost_micro_inr, estimated) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE)",
-            self.id, self.team["id"], self.key["id"], model.provider, model.name, kind,
-            prompt_tokens, completion_tokens, cost)
-        await self.s.limits.settle(self.team["id"], reservation, cost, prompt_tokens + completion_tokens)
-        self.cost += cost
+        await self.ledger(model, prompt_tokens, completion_tokens, kind, reservation, True)
 
 
 async def bill_embedding(ctx, tokens):
@@ -198,8 +216,38 @@ async def bill_embedding(ctx, tokens):
         "INSERT INTO usage_ledger (request_id, team_id, key_id, provider, model, kind, prompt_tokens, "
         "completion_tokens, cost_micro_inr) VALUES ($1,$2,$3,$4,$5,'embedding',$6,0,$7)",
         ctx.id, ctx.team["id"], ctx.key["id"], config.EMBEDDING_PROVIDER, config.EMBEDDING_MODEL, tokens, cost)
-    await ctx.s.limits.settle(ctx.team["id"], "none", cost, 0)
+    await ctx.s.limits.settle(ctx.team, "none", cost, 0)
     ctx.cost += cost
+
+
+async def same_answer(ctx, query, stored, chaos):
+    """Asks the cheapest usable model whether a stored question's answer also answers this one. Fails closed:
+    no budget, a timeout, an error or anything but "yes" is a miss. Billed to the team like any call."""
+    s = ctx.s
+    usable = routing.order("cheapest", None, ctx.team["allowed_models"], set(s.providers) - chaos, {}, {}, 200)
+    model = usable and usable[0]
+    if not model or await s.limits.breaker_state(model.provider) != "closed":
+        return False
+    messages = cache.verify_messages(query, stored)
+    estimate, limit = estimate_tokens(messages, None), config.CACHE_VERIFY_TIMEOUT_S
+    reservation, out_tokens = f"{ctx.id}:verify", 128  # room for a reasoning model to think before "yes"
+    if await s.limits.reserve(ctx.team, reservation, model.cost_micro_inr(estimate, out_tokens), estimate + out_tokens):
+        return False
+    payload = upstream.shape_body(model, {"messages": messages, "temperature": 0}, False, out_tokens)
+    try:
+        data = await ctx.timed(asyncio.wait_for(
+            upstream.complete(s.client, s.providers[model.provider], payload, limit), limit))
+    except Exception as exc:
+        log.warning("cache verification failed: %s", type(exc).__name__)
+        if isinstance(exc, asyncio.TimeoutError) or getattr(exc, "billable", False):
+            await ctx.record_timeout(model, estimate, out_tokens, "verify", reservation)
+        else:
+            await s.limits.settle(ctx.team, reservation, 0, 0)
+        return False
+    answer = str(data["choices"][0]["message"].get("content") or "")
+    usage = usage_of(data) or (estimate, len(answer) // 4)
+    await ctx.ledger(model, *usage, "verify", reservation, usage_of(data) is None)
+    return answer.strip().lower() == "yes"
 
 
 def scrub(value):
@@ -224,6 +272,11 @@ def check_body(body):
     for field, low, high, kind in (("max_tokens", 1, 100_000, int), ("max_completion_tokens", 1, 100_000, int),
                                    ("n", 1, 8, int), ("temperature", 0, 2, (int, float)), ("top_p", 0, 1, (int, float))):
         need(body.get(field) is None or number(body[field], low, high, kind), field)
+    for field in ("functions", "function_call", "logprobs", "top_logprobs", "logit_bias"):
+        if body.get(field) not in (None, False):
+            hint = " Use 'tools' and 'tool_choice'." if field.startswith("function") else ""
+            raise GatewayError(400, "invalid_request_error", f"'{field}' is not supported.{hint}",
+                               code="unsupported_parameter")
     need(body.get("model") is None or isinstance(body["model"], str), "model")
     need(body.get("stream") is None or isinstance(body["stream"], bool), "stream")
     for field in ("stream_options", "response_format", "prompt"):
@@ -241,6 +294,9 @@ def check_body(body):
     need(fmt is None or isinstance(fmt, dict), "response_format.json_schema")
     need(fmt is None or fmt.get("schema") is None or isinstance(fmt["schema"], dict), "response_format.json_schema.schema")
     for message in body.get("messages") if isinstance(body.get("messages"), list) else []:
+        if isinstance(message, dict) and (message.get("role") == "function" or message.get("function_call")):
+            raise GatewayError(400, "invalid_request_error", "'function' messages are not supported. Use 'tool'.",
+                               code="unsupported_parameter")
         calls = message.get("tool_calls") if isinstance(message, dict) else None
         need(calls is None or (isinstance(calls, list) and all(
             isinstance(c, dict) and isinstance(c.get("function"), dict) for c in calls)), "messages.tool_calls")
@@ -306,7 +362,7 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
                 if exc.billable:
                     await ctx.record_timeout(model, estimate, out_tokens, kind, reservation)
                 else:
-                    await s.limits.settle(ctx.team["id"], reservation, 0, 0)
+                    await s.limits.settle(ctx.team, reservation, 0, 0)
                 last_error = exc
                 ctx.attempts.append({"provider": model.provider, "model": model.name, "status": exc.status,
                                      "error": guardrails.redact(exc.message)[0][:200],
@@ -324,7 +380,7 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
                 continue
             except BaseException:
                 await s.limits.breaker_release_probe(model.provider)
-                await s.limits.settle(ctx.team["id"], reservation, 0, 0)
+                await s.limits.settle(ctx.team, reservation, 0, 0)
                 raise
             took = round((time.perf_counter() - began) * 1000, 1)
             ctx.attempts.append({"provider": model.provider, "model": model.name, "status": 200, "error": None, "ms": took})
@@ -463,6 +519,13 @@ async def handle(ctx, request):
     except Exception:
         raise GatewayError(400, "invalid_request_error", "Request body must be a JSON object")
     check_body(body)
+    fmt = body.get("response_format") or {}
+    if fmt.get("type") in ("json_schema", "json_object") and (fmt.get("json_schema") or {}).get("schema"):
+        # a schema that cannot be enforced is refused here, before anything is billed
+        reason = guardrails.check_schema(fmt["json_schema"]["schema"])
+        if reason:
+            raise GatewayError(400, "invalid_request_error", f"Unsupported JSON schema: {guardrails.redact(reason)[0]}",
+                               code="invalid_schema")
     for field in ("max_tokens", "max_completion_tokens"):
         if body.get(field) is not None:
             body[field] = min(body[field], MAX_OUTPUT_TOKENS)
@@ -521,7 +584,10 @@ async def handle(ctx, request):
             await bill_embedding(ctx, embed_tokens)
             scope_key = cache.scope(ctx.team["id"], [ctx.prompt_name, ctx.prompt_version], policy, ctx.route, body, messages, ctx.team["allowed_models"])
             s.metrics["cache_lookups"] += 1
-            hit = await cache.lookup(s.pool, ctx.team["id"], scope_key, query, embedding, ctx.team["cache_threshold"])
+            hit, candidate = await cache.lookup(s.pool, ctx.team["id"], scope_key, query, embedding,
+                                                ctx.team["cache_threshold"])
+            if candidate and config.CACHE_VERIFY and await same_answer(ctx, query, candidate[0], chaos):
+                hit = candidate[1]
             source = hit and config.MODELS.get(hit["model"])
             if source and source.provider in chaos:  # asked to fail that provider: do not answer with its cached reply
                 hit = None
@@ -658,6 +724,13 @@ async def stream_response(ctx, candidates, body, chaos, max_tokens, include_usag
             settled.append(task)
         return asyncio.shield(settled[0])
 
+    async def finish_billing(outcome="ok"):
+        """The answer is already with the client: a store that died mid-stream must not cut the stream off."""
+        try:
+            await settle(outcome)
+        except Exception as exc:
+            log.error("request %s: billing failed (%s)", ctx.id, type(exc).__name__)
+
     async def cleanup():
         """Runs after every stream, however it ended (including before the first chunk was read)."""
         try:
@@ -696,16 +769,19 @@ async def stream_response(ctx, candidates, body, chaos, max_tokens, include_usag
                 if choices:
                     yield sse({**base, "choices": choices})
         except (upstream.UpstreamError, ValueError) as exc:
-            await settle("error")
+            await finish_billing("error")
             ctx.finish(502, "stream_interrupted")
             yield sse({"error": {"message": "Provider failed mid-stream; the response is incomplete",
                                  "type": "upstream_error", "code": "stream_interrupted"}})
             return
-        await settle()
+        await finish_billing()
         if embedding and scope_key and not finish["tools"]:
-            await maybe_store(ctx, scope_key, query, embedding, model.name,
-                              [{"index": 0, "finish_reason": finish["reason"],
-                                "message": {"role": "assistant", "content": ctx.output}}])
+            try:
+                await maybe_store(ctx, scope_key, query, embedding, model.name,
+                                  [{"index": 0, "finish_reason": finish["reason"],
+                                    "message": {"role": "assistant", "content": ctx.output}}])
+            except Exception as exc:
+                log.warning("request %s: answer not cached (%s)", ctx.id, type(exc).__name__)
         ctx.finish()
         maybe_shadow(ctx, body)
         if include_usage:
@@ -745,6 +821,13 @@ async def metrics(request: Request):
               "tomato_fallbacks_total": s.metrics["fallbacks"], "tomato_cache_hits_total": s.metrics["cache_hits"],
               "tomato_cache_lookups_total": s.metrics["cache_lookups"],
               "tomato_trace_dropped_total": s.publisher.dropped, "tomato_trace_queue_depth": s.publisher.queue.qsize()}
+    try:  # what is waiting in Redis for the workers, which the in-process queue above cannot show
+        queued = await asyncio.wait_for(tracing.backlog(s.trace_redis), 1.0)
+        for stream, (length, lag) in queued.items():
+            name = "trace" if stream == tracing.TRACE_STREAM else stream
+            values[f"tomato_{name}_stream_length"], values[f"tomato_{name}_stream_lag"] = length, lag
+    except Exception as exc:
+        log.warning("queue backlog unavailable: %s", type(exc).__name__)
     return PlainTextResponse("".join(f"{k} {v}\n" for k, v in values.items()))
 
 
@@ -765,6 +848,11 @@ if config.ENABLE_EVAL_HOOKS:
                 raise ValueError
         except (ValueError, TypeError, AttributeError):
             raise GatewayError(400, "invalid_request_error", "expected {rpm?, budget_inr?, blocked_topics?}")
+        # silently clamped: anonymous callers cannot mint more than the deployment allows
+        if config.EVAL_MAX_BUDGET_INR is not None:
+            budget = min(config.DEFAULT_BUDGET_INR if budget is None else budget, config.EVAL_MAX_BUDGET_INR)
+        if config.EVAL_MAX_RPM is not None:
+            rpm = min(config.DEFAULT_RPM if rpm is None else rpm, config.EVAL_MAX_RPM)
         try:
             team, _ = await db.create_team(app.state.pool, "eval-" + uuid.uuid4().hex[:8],
                                            budget_inr=budget, blocked_topics=topics)

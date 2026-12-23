@@ -6,6 +6,7 @@ import logging
 
 log = logging.getLogger("tomato.tracing")
 TRACE_STREAM, SHADOW_STREAM = "traces", "shadow"
+GROUPS = {TRACE_STREAM: "writers", SHADOW_STREAM: "shadow"}  # the consumer groups of tomato/workers
 
 
 class Publisher:
@@ -48,3 +49,18 @@ class Publisher:
             finally:
                 for _ in batch:
                     self.queue.task_done()
+
+
+async def backlog(redis):
+    """{stream: (length, lag)}. Length includes processed entries still kept; lag is what the workers have not
+    finished (not yet delivered plus unacknowledged), and is the length when no worker has ever connected."""
+    out = {}
+    for stream, name in GROUPS.items():
+        length = await redis.xlen(stream)
+        lag = length
+        if await redis.exists(stream):
+            for group in await redis.xinfo_groups(stream):
+                if group["name"] == name and group.get("lag") is not None:
+                    lag = int(group["lag"]) + int(group["pending"])
+        out[stream] = (length, lag)
+    return out

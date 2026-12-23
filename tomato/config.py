@@ -14,6 +14,19 @@ def flag(name, default=False):
 
 DATABASE_URL = env("DATABASE_URL", "postgresql://tomato:tomato@localhost:5432/tomato")
 REDIS_URL = env("REDIS_URL", "redis://localhost:6379/0")
+# Optional separate Redis for the trace and shadow streams, so losing it does not stop requests.
+TRACE_REDIS_URL = env("TRACE_REDIS_URL", REDIS_URL)
+
+
+def _optional(name, kind):
+    value = env(name)
+    return None if value is None else kind(value)
+
+
+# Caps on what the anonymous eval hook can mint and spend. Unset = no cap.
+EVAL_MAX_BUDGET_INR = _optional("EVAL_MAX_BUDGET_INR", float)
+EVAL_MAX_RPM = _optional("EVAL_MAX_RPM", int)
+EVAL_TOTAL_BUDGET_INR = _optional("EVAL_TOTAL_BUDGET_INR", float)  # spend of all eval- teams per month
 ENABLE_EVAL_HOOKS = flag("ENABLE_EVAL_HOOKS")
 ADMIN_TOKEN = env("ADMIN_TOKEN", "")
 INTERNAL_API_KEY = env("INTERNAL_API_KEY", "")  # key the eval/shadow worker uses on the gateway
@@ -38,6 +51,10 @@ EMBEDDING_USD_PER_M = float(env("EMBEDDING_USD_PER_M", "0.15"))
 CACHE_THRESHOLD = float(env("CACHE_THRESHOLD", "0.92"))
 CACHE_TTL_S = int(env("CACHE_TTL_S", "3600"))
 AUTH_CACHE_S = float(env("AUTH_CACHE_S", "3"))
+# Reworded questions that clear the similarity threshold are confirmed by the cheapest model; no answer = miss.
+CACHE_VERIFY = flag("CACHE_VERIFY", True)
+CACHE_VERIFY_TIMEOUT_S = float(env("CACHE_VERIFY_TIMEOUT_S", "2.5"))
+REQUEST_LOG = flag("REQUEST_LOG", True)  # one JSON line per request on stdout, no content
 
 
 @dataclass(frozen=True)

@@ -132,4 +132,12 @@ the long "Spend by team" card (item 10).
 
 ## Test runs
 
-Suite on the earlier code (about 16:12): **210 passed** in 423 s.
+- Suite before the 16:21 edits: **210 passed** in 423 s.
+- Suite after them (started about 16:27): **210 passed** in 416 s. `tests/test_round1.py` (written 16:31) is not in that count and was not run.
+
+## Added while this audit was being written
+
+- `scripts/seed_demo.py` (16:36): run twice on a mock stack, exit 0 both times, creates 3 teams, a 2-version prompt and
+  a dataset. This closes the seed-data gap (M6, "Migrations and seed data") once committed and listed in the README.
+- `scripts/k6.js` (16:36): answers the "Locust or k6" line. **Not run** (k6 is not installed here), so that line stays
+  unverified. No `docs/DEMO.md` yet.

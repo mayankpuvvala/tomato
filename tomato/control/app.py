@@ -299,6 +299,11 @@ class EvalIn(BaseModel):
 
 @app.post("/admin/datasets", dependencies=[Depends(require_super)])
 async def create_dataset(body: DatasetIn):
+    for case in body.cases:
+        if case.match == "json_schema" and case.schema_:  # an unusable schema would fail every run of the dataset
+            reason = guardrails.validate_json("{}", case.schema_)[1]
+            if reason and reason.startswith("invalid schema"):
+                raise HTTPException(400, reason)
     cases = [c.model_dump(by_alias=True) for c in body.cases]
     dataset_id = await app.state.pool.fetchval(
         "INSERT INTO datasets (name, cases) VALUES ($1,$2) RETURNING id", body.name, cases)
