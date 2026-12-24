@@ -1,10 +1,9 @@
-# Blockers and open items (resume from here)
+# Open items (2026-12-24)
 
-| # | Item | Why (exact) | To resume |
-|---|------|-------------|-----------|
-| 1 | Docker Compose cannot run on the dev PC | no Docker and no WSL distro there. It does run in CI (run 51326690652 built and smoke-tested it) | on any Docker host: `docker compose up -d --build`, then `python scripts/compose_smoke.py` (needs `ENABLE_EVAL_HOOKS=true` and `ADMIN_TOKEN`) |
-| 2 | Public deployment | see the lines below | deploy the `docker-compose.yml` services (Postgres with pgvector, Redis, gateway, control, two workers, agent). With real keys and eval hooks on, set `EVAL_MAX_BUDGET_INR`, `EVAL_MAX_RPM`, `EVAL_TOTAL_BUDGET_INR` and `AGENT_TOKEN` |
-| 3 | Load target not reliably met | under 50 ms p95 in 7 of 20 Railway runs (8 workers, logging off); 99.7-119.6 ms on a 2-CPU CI runner | dedicated CPUs and a separate load generator; see loadtest-railway.md |
-| 4 | First Gemini key out of prepaid credit (HTTP 402) | provider billing | top up in AI Studio; the gateway already fails over to the next key |
+| # | Item | Detail |
+|---|------|--------|
+| 1 | Load target not measured on the live gateway | Met in 38 of 40 runs on temporary Railway copies (16 workers, mock provider); CI and laptop runs miss it. A live test would use up the real providers' quotas. See [loadtest-railway.md](loadtest-railway.md) |
+| 2 | Groq free quota | 100 requests a day per key for `openai/gpt-oss-20b`. Once used up, ordinary requests fall back to Gemini and evals pinned to that model fail until it resets |
+| 3 | Cache misses some rewordings | 18 of 30 same-answer pairs hit in `scripts/cache_eval.py`, chosen over the risk of wrong answers |
 
 Deployed on Railway: https://gateway-production-126bebdb.up.railway.app and https://control-production-5daa0592.up.railway.app.
