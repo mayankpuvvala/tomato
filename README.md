@@ -88,7 +88,7 @@ Only `POST /v1/chat/completions` and `GET /v1/models` are provided (no embedding
 | `max_tokens` above `MAX_OUTPUT_TOKENS`; `n` 5 to 8 | lowered to the cap; `n` to 4 (`n` above 8 is `400`) |
 | No `max_tokens` and the budget is nearly used | the reservation and the output cap drop to 256, then 128 tokens, before `429 budget_exceeded` |
 | `response_format` JSON with `stream: true` | buffered, validated (one repair), then sent as SSE |
-| Body over `MAX_BODY_BYTES` | `413` with `{"detail": ...}`, not the OpenAI error shape (same shape as control API and agent errors) |
+| Body over `MAX_BODY_BYTES` | `413` in the OpenAI error shape, code `request_too_large` (control API and agent errors use the same shape) |
 
 `reasoning_effort` is set by the gateway per model (`none` for Gemini, `low` for Groq), and the response's `model` is the
 model that answered.
