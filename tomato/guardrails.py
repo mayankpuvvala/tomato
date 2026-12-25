@@ -44,8 +44,9 @@ _PATTERNS = [
         r"|(?<!\w)\(\d{3}\)\s?\d{3}[\s.-]\d{4}(?!\d)")),
 ]
 # Hindi: a run of 10 or more spoken digits ("नौ आठ सात ...") is treated as a phone number.
-_HI_WORD = "(?:शून्य|एक|दो|तीन|चार|पांच|पाँच|छह|छः|सात|आठ|नौ)"
-_HI_SPOKEN = re.compile(rf"(?:{_HI_WORD}[\s,-]*){{10,}}")
+_HI_WORD = "(?:शून्य|ज़ीरो|जीरो|सिफ़र|सिफर|एक|दो|तीन|चार|पांच|पाँच|छह|छः|छे|सात|आठ|नौ)"
+_HI_SPOKEN = re.compile(rf"(?:(?:(?:डबल|ट्रिपल)\s*)?{_HI_WORD}[\s,-]*){{4,}}")
+_REPEAT = {"double": 2, "triple": 3, "डबल": 2, "ट्रिपल": 3}
 
 
 # Any 4-4-4 number. Real Aadhaar never starts 0 or 1, but people test with "1234 5678 9012"; without the
@@ -65,7 +66,19 @@ def _years_or_range(value):
 
 
 _EN_WORD = "(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
-_EN_SPOKEN = re.compile(rf"(?<![A-Za-z])(?i:(?:{_EN_WORD}(?![A-Za-z])[\s,-]*){{10,}})")
+_EN_SPOKEN = re.compile(rf"(?<![A-Za-z])(?i:(?:(?:(?:double|triple)[\s-]*)?{_EN_WORD}(?![A-Za-z])[\s,-]*){{4,}})")
+
+
+def _spoken_digits(run):
+    """How many digits a run of number words stands for ("double nine" is two)."""
+    total, times = 0, 1
+    for word in re.split(r"[\s,-]+", run.lower().strip(" ,-")):
+        repeat = _REPEAT.get(word)
+        if repeat:
+            times = repeat
+        else:
+            total, times = total + times, 1
+    return total
 
 
 def redact(text: str, hint=False):
@@ -92,6 +105,8 @@ def redact(text: str, hint=False):
                 continue
             claim(start, end, label)
     for match in [*_HI_SPOKEN.finditer(normalised), *_EN_SPOKEN.finditer(normalised)]:
+        if _spoken_digits(match.group()) < 10:
+            continue
         spans.append((match.start(), match.start() + len(match.group().rstrip(" ,-")), "PHONE"))
     if not spans:
         return text, 0

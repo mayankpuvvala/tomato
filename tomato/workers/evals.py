@@ -8,7 +8,7 @@ import time
 import httpx
 import redis.asyncio as redis_async
 
-from .. import cache, config, db, guardrails, heartbeat, tracing
+from .. import cache, config, db, guardrails, heartbeat, logs, tracing
 from .trace import ensure_group
 
 log = logging.getLogger("tomato.evals")
@@ -170,6 +170,8 @@ async def pulse(pool, redis):
 
 
 async def main():
+    logs.setup("eval-worker")
+    log.info("started")
     if not config.INTERNAL_API_KEY:
         raise SystemExit("INTERNAL_API_KEY must be set")
     pool = await db.connect(size=5)

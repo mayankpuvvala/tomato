@@ -17,10 +17,12 @@ import redis.asyncio as redis_async
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-from .. import cache, config, db, errors, guardrails, prompts, routing, tracing, upstream
+from .. import cache, config, db, errors, guardrails, logs, prompts, routing, tracing, upstream
 from ..bodylimit import BodyLimit
 from ..limits import Limits
+from ..schemas import TraceEvent
 
+logs.setup("gateway")
 log = logging.getLogger("tomato.gateway")
 request_log = logging.getLogger("tomato.request")  # one JSON line per request: ids, status, timing; no content
 if not request_log.handlers:
@@ -31,6 +33,7 @@ _background = set()
 MAX_BODY_BYTES = int(config.env("MAX_BODY_BYTES", str(1_000_000)))
 MAX_OUTPUT_TOKENS = int(config.env("MAX_OUTPUT_TOKENS", "4096"))
 MAX_CHOICES = 4
+NO_RETRY = {"x-should-retry": "false"}
 
 
 class GatewayError(Exception):
@@ -236,31 +239,32 @@ class Context:
         m["requests"] += 1
         m["errors"] += status >= 500
         m["fallbacks"] += self.fallback
+        served = self.model or self.cached_from  # a cache hit is answered by the model that wrote the entry
         if config.REQUEST_LOG:
             request_log.info(json.dumps({
                 "ts": round(time.time(), 3), "request_id": self.id, "correlation_id": self.correlation,
                 "team_id": self.team and self.team["id"], "key_id": self.key and self.key["id"], "route": self.route,
                 "status": status, "error_type": error_type, "latency_ms": round(self.elapsed_ms(), 1),
-                "overhead_ms": round(self.overhead_ms(), 1), "provider": self.model and self.model.provider,
-                "model": self.model and self.model.name, "cache": self.cache_state, "fallback": self.fallback,
+                "overhead_ms": round(self.overhead_ms(), 1), "provider": served and served.provider,
+                "model": served and served.name, "cache": self.cache_state, "fallback": self.fallback,
                 "stream": self.stream}))
         preview = " | ".join(guardrails.redact(guardrails.text_of(x.get("content")))[0]
                              for x in self.messages if x.get("role") in ("user", "tool"))
         output = guardrails.redact(self.output)[0]
         asked, returned = tool_steps(self.messages, self.tool_calls)
-        self.s.publisher.publish({
+        self.s.publisher.publish(TraceEvent(**{
             "tool_calls": asked, "tool_results": returned,
             "request_id": self.id, "correlation_id": self.correlation,
             "team_id": self.team and self.team["id"], "route": self.route,
             "policy": self.team and self.team["routes"].get(self.route, self.team["routing_policy"]),
-            "provider": self.model and self.model.provider, "model": self.model and self.model.name,
+            "provider": served and served.provider, "model": served and served.name,
             "prompt_name": self.prompt_name, "prompt_version": self.prompt_version,
             "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
             "cost_inr": self.cost / 1_000_000, "latency_ms": round(self.elapsed_ms(), 1),
             "ttft_ms": self.ttft_ms, "overhead_ms": round(self.overhead_ms(), 1),
             "cache_hit": self.cache_state == "hit", "cache": self.cache_state, "fallback": self.fallback, "attempts": self.attempts,
             "status": status, "error_type": error_type, "stream": self.stream, "variant": self.variant,
-            "input_preview": preview[:500], "output_preview": output[:500], "created_at": time.time()})
+            "input_preview": preview[:500], "output_preview": output[:500], "created_at": time.time()}))
 
     async def ledger(self, model, prompt_tokens, completion_tokens, kind, reservation, estimated):
         """Write the durable ledger row and settle the reservation. Returns the cost in micro-INR."""
@@ -435,7 +439,7 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
                     break
             if short:
                 await s.limits.breaker_release_probe(model.provider)
-                raise GatewayError(429, "budget_exceeded", f"Team budget exceeded ({short} budget)")
+                raise GatewayError(429, "budget_exceeded", f"Team budget exceeded ({short} budget)", headers=NO_RETRY)
             call = upstream.open_stream if stream else upstream.complete
             began, attempted = time.perf_counter(), True
             try:
@@ -497,12 +501,18 @@ async def call_with_fallback(ctx, candidates, body, chaos, stream, max_tokens, k
         outcome = await one_provider(model, 1 if state == "probe" else config.MAX_ATTEMPTS_PER_PROVIDER, not short)
         if outcome:
             return outcome
-    if not attempted and skipped:  # every usable breaker is open: one last-resort try beats a certain failure
-        outcome = await one_provider(skipped[0], 1)
+    # Nothing else worked: one try for each model behind an open breaker beats a certain failure. A quota is per
+    # model and the breaker per provider, so another model of that provider may well answer.
+    for model in skipped:
+        outcome = await one_provider(model, 1)
         if outcome:
             return outcome
     if last_error and last_error.status in (400, 413, 422):
         raise GatewayError(400, "invalid_request_error", guardrails.redact(last_error.message)[0])
+    failed = [a["status"] for a in ctx.attempts if a["status"] not in (0, 200) and not str(a["error"]).startswith("chaos")]
+    if last_error and failed and all(status == 429 for status in failed):
+        raise GatewayError(429, "rate_limit_exceeded", "Every provider is rate limited; try again shortly",
+                           headers={"Retry-After": str(max(1, int(last_error.retry_after or 5)))})
     raise GatewayError(502, "upstream_error", "All providers failed for this request")
 
 
@@ -534,6 +544,11 @@ def normalise_tool_calls(calls, ids, with_index):
         else:
             call["id"] = call.get("id") or "call_" + uuid.uuid4().hex[:24]
             call.setdefault("type", "function")
+
+
+def finish_reason(reason, has_tool_calls):
+    """Some providers report "stop" for an answer that calls tools; agents branch on "tool_calls"."""
+    return "tool_calls" if has_tool_calls and reason in (None, "stop") else reason or "stop"
 
 
 def completion(ctx, model_name, choices, usage):
@@ -621,6 +636,8 @@ async def handle(ctx, request):
             body[field] = min(body[field], MAX_OUTPUT_TOKENS)
     if body.get("n") is not None:
         body["n"] = min(body["n"], MAX_CHOICES)
+    if fmt.get("type") in ("json_schema", "json_object"):
+        body["n"] = None  # only one choice is validated, so only one is asked for
     ctx.stream = bool(body.get("stream"))
     messages = clean_messages(body.get("messages") or [])
 
@@ -643,7 +660,7 @@ async def handle(ctx, request):
         raise GatewayError(400, "content_blocked", f"This request touches a blocked topic: {topic}")
     short = await s.limits.exhausted(ctx.team, spend)
     if short:
-        raise GatewayError(429, "budget_exceeded", f"Team budget exceeded ({short} budget)")
+        raise GatewayError(429, "budget_exceeded", f"Team budget exceeded ({short} budget)", headers=NO_RETRY)
 
     body = {**body, "messages": messages}
     for field in ("tools", "tool_choice", "response_format", "stop"):
@@ -750,10 +767,11 @@ async def handle(ctx, request):
         message["content"] = cleaned
 
     choices = [{"index": 0, "message": message,
-                "finish_reason": data["choices"][0].get("finish_reason") or "stop"}]
+                "finish_reason": finish_reason(data["choices"][0].get("finish_reason"), message.get("tool_calls"))}]
     for extra in data["choices"][1:]:
-        choices.append({"index": extra.get("index"), "message": assistant_message(extra["message"]),
-                        "finish_reason": extra.get("finish_reason") or "stop"})
+        other = assistant_message(extra["message"])
+        choices.append({"index": extra.get("index"), "message": other,
+                        "finish_reason": finish_reason(extra.get("finish_reason"), other.get("tool_calls"))})
     out = completion(ctx, model.name, choices, usage_dict(*total))
     ctx.output = message["content"] or json.dumps(message.get("tool_calls") or "")
     ctx.tool_calls = message.get("tool_calls") or []
@@ -864,9 +882,11 @@ async def stream_response(ctx, candidates, body, chaos, max_tokens, include_usag
                         whole["arguments"] += function.get("arguments") or ""
                     finish["tool_chars"] += len(json.dumps(delta["tool_calls"])) if delta.get("tool_calls") else 0
                     text.append(delta.get("content") or "")
-                    finish["reason"] = choice.get("finish_reason") or finish["reason"]
-                    choices.append({"index": choice.get("index", 0), "delta": delta,
-                                    "finish_reason": choice.get("finish_reason")})
+                    reason, index = choice.get("finish_reason"), choice.get("index", 0)
+                    if reason:
+                        reason = finish_reason(reason, any(i == index for i, _ in finish["calls"]))
+                    finish["reason"] = reason or finish["reason"]
+                    choices.append({"index": index, "delta": delta, "finish_reason": reason})
                 if choices:
                     yield sse({**base, "choices": choices})
         except (upstream.UpstreamError, ValueError) as exc:

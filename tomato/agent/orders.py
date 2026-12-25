@@ -9,14 +9,14 @@ from datetime import date, timedelta
 REFUND_WINDOW_DAYS = 7
 _STRONG = {"yes", "yeah", "yep", "sure", "ok", "okay", "proceed", "confirm", "confirmed", "go", "haan", "हाँ", "हां"}
 _SOFT = {"please", "ahead", "do", "it", "create", "the", "refund", "request", "with", "that", "now", "thank", "you", "ji",
-         "i", "want", "and", "जी"}
+         "i", "want", "and", "process", "for", "order", "like", "would", "id", "i'd", "जी"}
 
 
-def confirms(message):
+def confirms(message, order_id=None):
     """Only a short, unambiguous yes. Every token must be expected: other words, other scripts, numbers and
     questions all mean "not yet"."""
-    words = [w.strip(".,!;:'\"()-।") for w in (message or "").lower().split()]
-    words = [w for w in words if w]
+    words = [w.strip(".,!;:'\"()-।#") for w in (message or "").lower().split()]
+    words = [w for w in words if w and w != order_id]  # naming the order on offer is fine; any other number is not
     return ("?" not in (message or "") and 0 < len(words) <= 8
             and bool(_STRONG & set(words)) and set(words) <= _STRONG | _SOFT)
 
@@ -74,7 +74,7 @@ def create_refund_request(db, order_id, session, **_):
         return {**dict(existing), "status": "already_created"}
     offer = session.get("pending")
     if (not offer or offer["order_id"] != order_id or offer["turn"] != session["turn"] - 1
-            or not confirms(session["last_user"])):
+            or not confirms(session["last_user"], order_id)):
         return {"error": "confirmation_required",
                 "message": "State the refund amount in digits and wait for the customer to reply yes before creating the request."}
     amount = calculate_refund_amount(db, order_id)

@@ -19,6 +19,10 @@ _PERSONAL = re.compile(
     r"|(?-i:\b(?!(?:Explain|Describe|Tell|Show|Give|Share|Summari[sz]e|What|How|Is|Are|Does|Do|Can|About|Please|The)\b)"
     r"[A-Z][a-z]+\s[A-Z][a-z]+)(?:'s|\u2019s)\s+(?:order|parcel|package|delivery|booking|account|refund|ticket)"
     r"|\b(?:did|have|am|was) i\b"
+    # something already under way: "the order I just placed", "deducted for me", "track the order"
+    r"|\bfor me\b|\borders?\s+(?:that\s+)?i\b|\bi\s+(?:just\s+)?(?:placed|made|cancell?ed|requested)\b"
+    r"|\b(?:track|cancel)\s+(?:the|this|that)\s+(?:\w+\s+)?(?:order|parcel|package|delivery|booking|subscription)\b"
+    r"|\u0939\u092e\u093e\u0930[\u093e\u0940\u0947]"
     r"|\b(?:my|our)\s+(?:\w+\s+)?(?:order|account|refund|payment|balance|bill|delivery|subscription|wallet|address|booking|ticket|card|name)s?\b"
     r"|\bi\s+(?:ordered|paid|received|bought|was charged)\b"
     r"|\b(?:order|account)\s*(?:id|number|#)"
@@ -186,7 +190,8 @@ def eligible(body, messages, redactions):
 def scope(team_id, prompt_ref, policy, route, body, messages, allowed=()):
     parts = [sorted(allowed), team_id, prompt_ref, policy, route, body.get("model"),
              [guardrails.text_of(m.get("content")) for m in messages if m.get("role") != "user"],
-             [body.get(k) for k in ("temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "seed")]]
+             [body.get(k) for k in ("temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "seed",
+                                    "presence_penalty", "frequency_penalty")]]
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()
 
 

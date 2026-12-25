@@ -152,7 +152,8 @@ function Dashboard({themeName}) {
   const [s, , error] = useLoad('/admin/stats?hours=' + hours, 5000);
   const [traces] = useLoad('/admin/traces?limit=500', 5000);
   const series = useMemo(() => {
-    const rows = (traces || []).map(t => ({...t, ts: seconds(t.created_at)})).filter(t => t.ts).sort((a, b) => a.ts - b.ts);
+    const since = Date.now() / 1000 - hours * 3600;
+    const rows = (traces || []).map(t => ({...t, ts: seconds(t.created_at)})).filter(t => t.ts >= since).sort((a, b) => a.ts - b.ts);
     if (!rows.length) return null;
     const first = rows[0].ts, last = rows[rows.length - 1].ts, size = Math.max(60, Math.ceil((last - first) / 24));
     // at least 12 buckets: with fewer points uPlot stretches the time axis over years
@@ -167,11 +168,14 @@ function Dashboard({themeName}) {
       lx.push(r.ts); total.push(r.latency_ms ?? null); overhead.push(r.overhead_ms ?? null);
     });
     return {total: rows.length, volume: [x, y], latency: [lx, total, overhead]};
-  }, [traces]);
+  }, [traces, hours]);
   if (!s) return error ? html`<${Err} error=${error}/>` : html`<div class="bento">${[0, 1, 2, 3, 4, 5].map(i => html`<div class="card span2" key=${i}><${Skeleton} lines=${2}/></div>`)}</div>`;
   const label = WINDOWS.find(w => w[0] === hours)[1];
   const failures = Object.entries(s.provider_failures);
-  const spend = s.spend_by_team.map(t => ({name: t.team, value: t.cost_inr}));
+  const grouped = {};
+  s.spend_by_team.forEach(t => { const name = t.team === 'platform-internal' ? 'Platform (evals, shadow)' : t.team.startsWith('eval-') ? 'Test teams (eval-*)' : t.team;
+    grouped[name] = (grouped[name] || 0) + t.cost_inr; });
+  const spend = Object.entries(grouped).map(([name, value]) => ({name, value}));
   const totalSpend = spend.reduce((t, d) => t + d.value, 0);
   const errorTone = s.error_rate >= 0.01 ? 'bad' : s.errors > 0 ? 'warn' : '';
   return html`<${Err} error=${error}/>
@@ -247,7 +251,7 @@ function Teams() {
   return html`<${Err} error=${error}/>
   <${Card} title="Teams" note="Budgets, routing and keys per product team">
     <${DataTable} rows=${teams} noun="teams" empty="No teams yet." search=${t => t.id + ' ' + t.name + ' ' + t.routing_policy + ' ' + t.blocked_topics.join(' ')} placeholder="Search teams"
-      filters=${[['All', () => true], ['Product', t => !EVAL_TEAM(t)], ['Eval test', EVAL_TEAM]]}
+      filters=${[['Product', t => !EVAL_TEAM(t)], ['Eval test', EVAL_TEAM], ['All', () => true]]}
       action=${html`<button type="button" class="btn primary" onClick=${() => setCreating(true)}><${Icon} name="plus"/>New team</button>`}
       cols=${[['ID', t => html`<span class="muted">${t.id}</span>`, '', t => t.id], ['Name', t => html`<b class="name">${t.name}</b>`, '', t => t.name],
         ['Budget INR', t => n(t.budget_inr), 'num', t => t.budget_inr], ['Token budget', t => t.token_budget == null ? html`<span class="muted">no limit</span>` : t.token_budget.toLocaleString(), 'num', t => t.token_budget],
@@ -282,7 +286,7 @@ function Prompts() {
   const [list, load, error] = useLoad('/admin/prompts');
   const [draft, setDraft] = useState(null), [query, setQuery] = useState(''), [limit, setLimit] = useState(8);
   const save = e => {
-    e.preventDefault(); const f = fields(e.target), messages = [{role: 'system', content: f.content}];
+    e.preventDefault(); const f = fields(e.target), messages = draft.messages;
     const exists = (list || []).some(p => p.name === f.name);
     run(() => api(exists ? '/admin/prompts/' + encodeURIComponent(f.name) + '/versions' : '/admin/prompts', 'POST', exists ? {messages} : {name: f.name, messages}),
       r => { setDraft(null); notify('Saved ' + f.name + ' v' + r.version); load(); });
@@ -292,30 +296,41 @@ function Prompts() {
   const shown = (list || []).filter(p => !q || (p.name + ' ' + p.versions.map(text).join(' ')).toLowerCase().includes(q));
   return html`<${Err} error=${error}/>
   <${Toolbar}><${Search} value=${query} onChange=${setQuery} placeholder="Search prompts"/><span class="spacer"></span>
-    <button type="button" class="btn primary" onClick=${() => setDraft({name: '', content: ''})}><${Icon} name="plus"/>New prompt</button><//>
+    <button type="button" class="btn primary" onClick=${() => setDraft({name: '', messages: [{role: 'system', content: ''}, {role: 'user', content: '{{question}}'}]})}><${Icon} name="plus"/>New prompt</button><//>
   ${!list && !error && html`<div class="card"><${Skeleton}/></div>`}
   ${list && !shown.length && html`<div class="card"><${Empty} icon="file-text" title=${list.length ? 'No matching prompts.' : 'No prompts yet'}>${!list.length && 'Create one, then call it from the gateway with "prompt": {"name": ...}.'}<//></div>`}
   ${shown.slice(0, limit).map(p => html`<${Card} key=${p.name} title=${p.name} note=${p.versions.length + ' version' + (p.versions.length === 1 ? '' : 's') + ', production v' + p.production_version}
-    action=${html`<button type="button" class="btn sm" onClick=${() => setDraft({name: p.name, content: text(p.versions[p.versions.length - 1])})}><${Icon} name="plus"/>New version</button>`}>
+    action=${html`<button type="button" class="btn sm" onClick=${() => setDraft({name: p.name, messages: p.versions[p.versions.length - 1].messages.map(m => ({role: m.role, content: m.content}))})}><${Icon} name="plus"/>New version</button>`}>
     <div class="versions">${p.versions.map(v => html`<div class=${'version' + (v.version === p.production_version ? ' live' : '')} key=${v.version}>
       <div class="versionhead"><b>v${v.version}</b>${v.version === p.production_version ? html`<${Badge} tone="ok">live<//>`
         : html`<button type="button" class="btn sm" onClick=${() => run(() => api('/admin/prompts/' + encodeURIComponent(p.name) + '/promote', 'POST', {version: v.version}), load)}><${Icon} name="arrow-up"/>Promote</button>`}</div>
-      <pre class="tmpl">${text(v)}</pre></div>`)}</div><//>`)}
+      ${v.messages.map((m, i) => html`<div key=${i}><span class="muted small">${m.role}</span><pre class="tmpl">${m.content}</pre></div>`)}</div>`)}</div><//>`)}
   ${shown.length > limit && html`<button type="button" class="btn center" onClick=${() => setLimit(limit + 8)}>Show more (${shown.length - limit} left)</button>`}
   ${draft && html`<${Dialog} className="wide" label="Save a version" onClose=${() => setDraft(null)}><form class="dialogbody form" onSubmit=${save}>
     <${DialogHead} title=${draft.name ? 'New version of ' + draft.name : 'New prompt'} note="Saving does not change production. Promote a version to make it live." onClose=${() => setDraft(null)}/>
     <label class="field">Prompt name<input name="name" placeholder="prompt name" defaultValue=${draft.name} required/></label>
-    <label class="field">Template<textarea name="content" rows="10" placeholder="template with {{variables}}" defaultValue=${draft.content} required></textarea></label>
+    ${draft.messages.map((m, i) => { const change = patch => setDraft(d => ({...d, messages: d.messages.map((x, j) => j === i ? {...x, ...patch} : x)}));
+      return html`<div class="field" key=${i}><div class="actions"><select aria-label="Role" value=${m.role} onChange=${e => change({role: e.target.value})}>${['system', 'developer', 'user', 'assistant'].map(r => html`<option key=${r}>${r}</option>`)}</select>
+        ${draft.messages.length > 1 && html`<button type="button" class="btn sm ghost" onClick=${() => setDraft(d => ({...d, messages: d.messages.filter((_, j) => j !== i)}))}>Remove</button>`}</div>
+        <textarea rows="5" aria-label=${m.role + ' message'} placeholder="text with {{variables}}" value=${m.content} onChange=${e => change({content: e.target.value})} required></textarea></div>`; })}
+    <div><button type="button" class="btn sm" onClick=${() => setDraft(d => ({...d, messages: [...d.messages, {role: 'user', content: ''}]}))}><${Icon} name="plus"/>Add message</button></div>
     <div class="actions end"><button type="button" class="btn" onClick=${() => setDraft(null)}>Cancel</button><button class="btn primary">Save new version</button></div></form><//>`}`;
 }
 
 const STATUS_TONE = {done: 'ok', failed: 'bad', running: 'warn', queued: 'warn'};
+/* The answers behind a run's scores, loaded only when asked for. */
+function Cases({id}) {
+  const [run, , error] = useLoad('/admin/evals/' + id);
+  if (!run) return error ? html`<${Err} error=${error}/>` : html`<${Skeleton}/>`;
+  return html`<${Table} rows=${run.results} empty="No cases recorded." cols=${[['Case', r => r.case_index + 1, 'num'], ['Version', r => 'v' + r.version], ['Model', r => r.model],
+    ['Result', r => html`<${Badge} tone=${r.passed ? 'ok' : 'bad'}>${r.passed ? 'pass' : 'fail'}<//>`], ['Answer', r => r.error || excerpt(r.output), 'tmpl'], ['Ms', r => n(r.latency_ms, 0), 'num']]}/>`;
+}
 const Score = ({value}) => html`<div class="score"><span>${n(value * 100, 0)}%</span><div class="meter thin"><div style=${{width: value * 100 + '%'}}></div></div></div>`;
 function Evals() {
   const [runs, load, error] = useLoad('/admin/evals', 4000);
   const [sets, loadSets] = useLoad('/admin/datasets');
   const [prompts] = useLoad('/admin/prompts');
-  const [dialog, setDialog] = useState(null), [limit, setLimit] = useState(5);
+  const [dialog, setDialog] = useState(null), [limit, setLimit] = useState(5), [opened, setOpened] = useState(null);
   const addSet = e => { e.preventDefault(); const f = fields(e.target); run(async () => api('/admin/datasets', 'POST', {name: f.name, cases: JSON.parse(f.cases)}), d => { setDialog(null); notify('Dataset ' + d.id + ' saved'); loadSets(); }); };
   const start = e => { e.preventDefault(); const f = fields(e.target); run(() => api('/admin/evals', 'POST', {dataset_id: +f.dataset, prompt_name: f.prompt, versions: f.versions.split(',').map(Number), models: f.models.split(',').map(x => x.trim())}), r => { setDialog(null); notify('Run ' + r.id + ' queued'); load(); }); };
   return html`<${Err} error=${error}/>
@@ -332,7 +347,9 @@ function Evals() {
     ${r.summary ? html`<${Table} rows=${r.summary} cols=${[['Version', s => 'v' + s.version], ['Model', s => html`<span>${s.model} ${best !== worst && s.accuracy === best ? html`<${Badge} tone="ok">best<//>` : ''}</span>`],
       ['Accuracy', s => html`<${Score} value=${s.accuracy}/>`], ['Latency ms', s => n(s.avg_latency_ms, 0), 'num'], ['Cost INR', s => n(s.cost_inr, 5), 'num'], ['Errors', s => s.errors, 'num'],
       ['Schema compliance', s => s.schema_compliance == null ? '-' : n(s.schema_compliance * 100, 0) + '% of ' + s.schema_cases, 'num']]}/>`
-      : (r.status === 'queued' || r.status === 'running') && html`<${Skeleton}/>`}</section>`; })}
+      : (r.status === 'queued' || r.status === 'running') && html`<${Skeleton}/>`}
+    ${r.summary && html`<div class="actions"><button type="button" class="btn sm ghost" onClick=${() => setOpened(opened === r.id ? null : r.id)}>${opened === r.id ? 'Hide cases' : 'Show cases'}</button></div>`}
+    ${opened === r.id && html`<${Cases} id=${r.id}/>`}</section>`; })}
   ${runs && runs.length > limit && html`<button type="button" class="btn center" onClick=${() => setLimit(limit + 5)}>Show older runs (${runs.length - limit})</button>`}
   ${dialog === 'set' && html`<${Dialog} className="wide" label="New dataset" onClose=${() => setDialog(null)}><form class="dialogbody form" onSubmit=${addSet}>
     <${DialogHead} title="New dataset" onClose=${() => setDialog(null)}/>
@@ -410,8 +427,8 @@ function Timeline({trace}) {
       ${p.attempt && html`<${Badge} tone=${p.kind === 'ok' ? 'ok' : 'bad'}>${p.attempt.status || 'no reply'}<//>`}<span class="num">${n(p.ms, p.ms < 10 ? 1 : 0)} ms</span></li>`)}</ol>
     ${!attempts.length && html`<p class="muted">${trace.cache_hit ? 'Answered from the cache: no provider was called.' : 'No provider was called.'}</p>`}</div>`;
 }
-function TraceSheet({trace: t, onClose}) {
-  const facts = [['Time', t.created_at ? new Date(seconds(t.created_at) * 1000).toLocaleString() : '-'], ['Team', t.team_id], ['Provider', t.provider || '-'], ['Model', t.model || '-'],
+function TraceSheet({trace: t, team, onClose}) {
+  const facts = [['Time', t.created_at ? new Date(seconds(t.created_at) * 1000).toLocaleString() : '-'], ['Team', team], ['Provider', t.provider || '-'], ['Model', t.model || '-'],
     ['Route', t.route], ['Policy', t.policy], ['Cache', t.cache], ['Stream', t.stream ? 'yes' : 'no'], ['Fallback', t.fallback ? 'yes' : 'no'], ['Variant', t.variant], ['Error type', t.error_type],
     ['Prompt', t.prompt_name && t.prompt_name + ' v' + t.prompt_version], ['First token ms', t.ttft_ms], ['Correlation id', t.correlation_id]].filter(([, v]) => v !== null && v !== undefined && v !== '');
   return html`<${Dialog} className="sheet" label="Trace detail" onClose=${onClose}><div class="sheethead">
@@ -435,21 +452,24 @@ function TraceSheet({trace: t, onClose}) {
 
 function Traces() {
   const [rows, , error] = useLoad('/admin/traces?limit=100', 5000);
+  const [teams] = useLoad('/admin/teams');  // refused for a team admin, who only sees their own id
+  const names = useMemo(() => Object.fromEntries((teams || []).map(t => [t.id, t.name])), [teams]);
+  const teamName = id => names[id] || (id == null ? '-' : 'team ' + id);
   const [sel, setSel] = useState(null);
   return html`<${Err} error=${error}/>
   <${Card} title="Requests" note="The latest 100, refreshed every 5 seconds. Select a row for its timeline.">
     <${DataTable} rows=${rows} noun="traces" pageSize=${20} empty="No traces yet." onRow=${setSel} placeholder="Search request, correlation id, model, status, team"
-      search=${t => [t.request_id, t.correlation_id, t.model, t.status, t.team_id].join(' ')}
+      search=${t => [t.request_id, t.correlation_id, t.model, t.status, t.team_id, names[t.team_id]].join(' ')}
       filters=${[['All', () => true], ['Errors', t => t.status >= 400], ['Cache hits', t => t.cache_hit], ['Fallbacks', t => t.fallback]]}
       cols=${[
         ['Request', t => html`<button type="button" class="btn sm mono" onClick=${() => setSel(t)}>${t.request_id.slice(4, 12)}</button>`], ['Time', t => stamp(t.created_at), '', t => seconds(t.created_at)],
-        ['Team', t => t.team_id, 'num', t => t.team_id], ['Model', t => t.model || html`<span class="muted">-</span>`, '', t => t.model || ''],
+        ['Team', t => teamName(t.team_id), '', t => teamName(t.team_id)], ['Model', t => t.model || html`<span class="muted">-</span>`, '', t => t.model || ''],
         ['Status', t => html`<${Badge} tone=${tone(t.status)}>${t.status}<//>`, '', t => t.status],
         ['Latency ms', t => n(t.latency_ms, 0), 'num', t => t.latency_ms], ['Tokens', t => t.prompt_tokens + ' / ' + t.completion_tokens, 'num', t => t.prompt_tokens + t.completion_tokens],
         ['INR', t => n(t.cost_inr, 5), 'num', t => t.cost_inr],
         ['Flags', t => html`<div class="tags">${t.cache_hit && html`<${Badge} tone="ok">cache<//>`}${t.fallback && html`<${Badge} tone="warn">fallback<//>`}</div>`],
         ['Correlation', t => html`<span class="mono muted">${(t.correlation_id || '').slice(0, 14)}</span>`]]}/><//>
-  ${sel && html`<${TraceSheet} trace=${sel} onClose=${() => setSel(null)}/>`}`;
+  ${sel && html`<${TraceSheet} trace=${sel} team=${teamName(sel.team_id)} onClose=${() => setSel(null)}/>`}`;
 }
 
 function MyTeam({id}) {

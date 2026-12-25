@@ -31,6 +31,7 @@ async def spend_by_team(days_ago: int = 1) -> list[dict]:
         "SELECT t.name team, SUM(l.cost_micro_inr)/1000000.0 cost_inr, COUNT(DISTINCT l.request_id) requests "
         "FROM usage_ledger l JOIN teams t ON t.id=l.team_id "
         "WHERE (l.created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date - $1::int "
+        "AND t.name <> 'platform-internal' "  # evals and shadow calls, not a team
         "GROUP BY t.id ORDER BY 2 DESC", days_ago)
     return [{"team": r["team"], "cost_inr": float(r["cost_inr"]), "requests": r["requests"]} for r in rows]
 

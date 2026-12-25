@@ -8,7 +8,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from openai import APIError, AsyncOpenAI
 from pydantic import BaseModel, Field
 
-from .. import errors
+from .. import errors, logs
 from ..bodylimit import BodyLimit
 from . import orders
 
@@ -19,6 +19,8 @@ If the order is missing or not eligible, say why, briefly."""
 
 app = FastAPI(title="Tomato refund agent", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(BodyLimit, limit=20_000)
+logs.setup("refund-agent")
+logs.request_logger(app)
 errors.install(app)
 db = orders.connect()
 sessions = {}
@@ -45,7 +47,8 @@ class ChatIn(BaseModel):
 async def run_turn(session, message, llm):
     session["turn"] += 1
     session["last_user"] = message
-    correlation = f"agent-{uuid.uuid4().hex[:16]}"
+    # one id for the whole conversation, so the offer and the refund it led to are found together in the traces
+    correlation = session.setdefault("correlation", f"agent-{uuid.uuid4().hex[:16]}")
     history, made = session["history"], []
     history.append({"role": "user", "content": message})
     for _ in range(8):

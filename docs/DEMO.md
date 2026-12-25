@@ -22,6 +22,14 @@ export MOCK=...                      # devstack with mock providers only: the ad
 
 `X-Tomato-Chaos` and `/api/eval/*` need `ENABLE_EVAL_HOOKS=true` (devstack sets it).
 
+## The test hooks
+
+```bash
+curl -s $GATEWAY/api/eval/providers; echo
+curl -s -X POST $GATEWAY/api/eval/team -H "Content-Type: application/json" \
+  -d '{"rpm":100,"budget_inr":20,"blocked_topics":["gambling"]}'; echo   # returns {"api_key": ...}
+```
+
 ## 1. Seed demo data
 
 ```bash
@@ -46,6 +54,13 @@ ask() {
     -d "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"$question\"}]}" \
     | tr -d '\r' | grep -iE '^HTTP|^x-tomato-(provider|model|cache|fallback)|^retry-after|^\{'
 }
+```
+
+A streaming request with automatic provider selection:
+
+```bash
+curl -s -N -D - $GATEWAY/v1/chat/completions -H "Authorization: Bearer $KEY" -H "$JSON" -H "X-Tomato-Cache: off" \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Say hello from Tomato"}]}'
 ```
 
 ## 2. Routing policies
@@ -102,7 +117,25 @@ for i in 1 2 3; do KEY=$SLOW_KEY ask "quick question $i" -H "X-Tomato-Cache: off
 Expected: `429 budget_exceeded` (the capped team has budget 0), then 200, 200 and `429 rate_limit_exceeded` with
 `Retry-After`.
 
-## 7. Promote a prompt version without a restart
+## 7. Eval run: two versions, two models
+
+```bash
+DATASET=$(curl -s $CONTROL/admin/datasets -H "$AUTH" | j "[x['id'] for x in d if x['name']=='demo-support-questions'][0]")
+RUN=$(curl -s -X POST $CONTROL/admin/evals -H "$AUTH" -H "$JSON" \
+  -d "{\"dataset_id\":$DATASET,\"prompt_name\":\"demo_support_reply\",\"versions\":[1,2],\"models\":[\"gemini-3.1-flash-lite\",\"openai/gpt-oss-20b\"]}" | j "d['id']")
+for i in $(seq 1 120); do
+  STATUS=$(curl -s $CONTROL/admin/evals/$RUN -H "$AUTH" | j "d['status']")
+  [ "$STATUS" = done ] || [ "$STATUS" = failed ] && break
+  sleep 2
+done
+curl -s $CONTROL/admin/evals/$RUN -H "$AUTH" | j "'\n'.join([d['status']]+['v%(version)s %(model)-24s accuracy=%(accuracy).2f latency_ms=%(avg_latency_ms)s cost_inr=%(cost_inr)s schema_compliance=%(schema_compliance)s' % r for r in d['summary']])"
+```
+
+Mock providers only echo the question, so schema compliance is 0.0 there. The number is meaningful with real models.
+
+## 8. Promote a prompt version without a restart
+
+Promote the version that scored better in step 7.
 
 ```bash
 render() {
@@ -119,22 +152,6 @@ render
 ```
 
 Expected: version 1, then version 2, same processes.
-
-## 8. Eval run: two versions, two models
-
-```bash
-DATASET=$(curl -s $CONTROL/admin/datasets -H "$AUTH" | j "[x['id'] for x in d if x['name']=='demo-support-questions'][0]")
-RUN=$(curl -s -X POST $CONTROL/admin/evals -H "$AUTH" -H "$JSON" \
-  -d "{\"dataset_id\":$DATASET,\"prompt_name\":\"demo_support_reply\",\"versions\":[1,2],\"models\":[\"gemini-3.1-flash-lite\",\"openai/gpt-oss-20b\"]}" | j "d['id']")
-for i in $(seq 1 120); do
-  STATUS=$(curl -s $CONTROL/admin/evals/$RUN -H "$AUTH" | j "d['status']")
-  [ "$STATUS" = done ] || [ "$STATUS" = failed ] && break
-  sleep 2
-done
-curl -s $CONTROL/admin/evals/$RUN -H "$AUTH" | j "'\n'.join([d['status']]+['v%(version)s %(model)-24s accuracy=%(accuracy).2f latency_ms=%(avg_latency_ms)s cost_inr=%(cost_inr)s schema_compliance=%(schema_compliance)s' % r for r in d['summary']])"
-```
-
-Mock providers only echo the question, so schema compliance is 0.0 there. The number is meaningful with real models.
 
 ## 9. Traces and dashboard
 
@@ -205,3 +222,25 @@ yet.
 
 `k6 run -e GATEWAY_URL=$GATEWAY -e MOCK_URL=$MOCK scripts/k6.js` (50 concurrent streams; thresholds are documented at
 the top of the script) or `python scripts/loadtest.py`.
+
+Ineligible, missing and undelivered orders (nothing is refunded):
+
+```bash
+for order in 67890 99999 24680; do
+  for p in gemini groq; do [ -n "$MOCK" ] && curl -s -o /dev/null -X POST $MOCK/__control -H "$JSON" \
+    -d "{\"provider\":\"$p\",\"tool_call\":{\"name\":\"check_refund_eligibility\",\"arguments\":{\"order_id\":\"$order\"}}}"; done
+  SESSION=demo-$order-$(date +%s); say "Refund order $order"
+done
+```
+
+## 13. The agent's traces, tokens and cost
+
+One correlation id covers a whole conversation; every reply carries it.
+
+```bash
+SESSION=demo-trace-$(date +%s); mock_tool get_order
+CID=$(curl -s -X POST $AGENT/chat -H "$JSON" -d "{\"session_id\":\"$SESSION\",\"message\":\"Refund order 12345\"}" | j "d['correlation_id']")
+sleep 3
+curl -s "$CONTROL/admin/traces?correlation_id=$CID" -H "$AUTH" \
+  | j "'\n'.join('%s tokens=%s/%s inr=%s tools=%s' % (t['model'], t['prompt_tokens'], t['completion_tokens'], t['cost_inr'], [c['name'] for c in t['tool_calls']]) for t in d[::-1])"
+```
