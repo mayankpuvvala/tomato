@@ -166,6 +166,20 @@ async def authenticate(s, request):
     return found
 
 
+def tool_steps(messages, calls):
+    """(tools the model asked for in this answer, results handed back to it in this request), redacted and cut."""
+    asked = [{"name": guardrails.redact(str(c["function"].get("name")))[0][:100],
+              "arguments": str(guardrails.redact_value({"arguments": c["function"].get("arguments") or ""})[0]["arguments"])[:300]}
+             for c in calls]
+    first = len(messages)
+    while first and messages[first - 1].get("role") == "tool":
+        first -= 1
+    names = {c.get("id"): c["function"].get("name") for m in messages[:first] for c in m.get("tool_calls") or []}
+    returned = [{"name": names.get(m.get("tool_call_id")),
+                 "result": guardrails.redact(guardrails.text_of(m.get("content")))[0][:300]} for m in messages[first:]]
+    return asked, returned
+
+
 class Context:
     """Everything known about one request; becomes its trace."""
 
@@ -186,6 +200,7 @@ class Context:
         self.ttft_ms = None
         self.prompt_tokens = self.completion_tokens = self.cost = 0
         self.output = ""
+        self.tool_calls = []
         self.variant = None
         self.done = False
 
@@ -232,7 +247,9 @@ class Context:
         preview = " | ".join(guardrails.redact(guardrails.text_of(x.get("content")))[0]
                              for x in self.messages if x.get("role") in ("user", "tool"))
         output = guardrails.redact(self.output)[0]
+        asked, returned = tool_steps(self.messages, self.tool_calls)
         self.s.publisher.publish({
+            "tool_calls": asked, "tool_results": returned,
             "request_id": self.id, "correlation_id": self.correlation,
             "team_id": self.team and self.team["id"], "route": self.route,
             "policy": self.team and self.team["routes"].get(self.route, self.team["routing_policy"]),
@@ -739,6 +756,7 @@ async def handle(ctx, request):
                         "finish_reason": extra.get("finish_reason") or "stop"})
     out = completion(ctx, model.name, choices, usage_dict(*total))
     ctx.output = message["content"] or json.dumps(message.get("tool_calls") or "")
+    ctx.tool_calls = message.get("tool_calls") or []
     if embedding and scope_key:
         await maybe_store(ctx, scope_key, query, embedding, model.name, choices)
     ctx.finish()
@@ -781,10 +799,11 @@ class CleanupStreamingResponse(StreamingResponse):
 async def stream_response(ctx, candidates, body, chaos, max_tokens, include_usage, query, scope_key, embedding):
     model, stream, reservation, estimate = await call_with_fallback(ctx, candidates, body, chaos, True, max_tokens)
     ctx.ttft_ms = round(ctx.elapsed_ms(), 1)
-    text, finish, usage, settled = [], {"reason": None, "tools": False, "tool_chars": 0}, [None], []
+    text, finish, usage, settled = [], {"reason": None, "tools": False, "tool_chars": 0, "calls": {}}, [None], []
 
     async def bill(outcome):
         ctx.output = "".join(text)
+        ctx.tool_calls = [{"function": f} for f in finish["calls"].values()]
         generated = len(ctx.output) + finish["tool_chars"]
         await ctx.record(model, usage[0] or (estimate, generated // 4), usage[0] is None, reservation=reservation)
         if outcome == "cancelled":
@@ -838,6 +857,11 @@ async def stream_response(ctx, candidates, body, chaos, max_tokens, include_usag
                              if k in ("role", "content", "tool_calls", "refusal") and v is not None}
                     normalise_tool_calls(delta.get("tool_calls"), ids, with_index=True)
                     finish["tools"] |= bool(delta.get("tool_calls"))
+                    for call in delta.get("tool_calls") or []:  # deltas carry the name once, arguments in pieces
+                        whole = finish["calls"].setdefault((choice.get("index", 0), call["index"]), {"arguments": ""})
+                        function = call.get("function") or {}
+                        whole["name"] = function.get("name") or whole.get("name")
+                        whole["arguments"] += function.get("arguments") or ""
                     finish["tool_chars"] += len(json.dumps(delta["tool_calls"])) if delta.get("tool_calls") else 0
                     text.append(delta.get("content") or "")
                     finish["reason"] = choice.get("finish_reason") or finish["reason"]

@@ -423,6 +423,9 @@ function TraceSheet({trace: t, onClose}) {
       <div class="tiles">${[['Latency', n(t.latency_ms, 0) + ' ms'], ['Gateway overhead', n(t.overhead_ms, 1) + ' ms'], ['Cost', 'INR ' + n(t.cost_inr, 5)], ['Tokens in / out', t.prompt_tokens + ' / ' + t.completion_tokens]]
         .map(([k, v]) => html`<div class="tile" key=${k}><span class="muted">${k}</span><b>${v}</b></div>`)}</div>
       <h3>Timeline</h3><${Timeline} trace=${t}/>
+      ${(t.tool_calls || []).length + (t.tool_results || []).length > 0 && html`<h3>Tool steps</h3><dl class="kv">
+        ${(t.tool_results || []).map((r, i) => html`<${React.Fragment} key=${'r' + i}><dt>${r.name || 'tool'} returned</dt><dd class="mono">${r.result}</dd><//>`)}
+        ${(t.tool_calls || []).map((c, i) => html`<${React.Fragment} key=${'c' + i}><dt>model calls ${c.name}</dt><dd class="mono">${c.arguments}</dd><//>`)}</dl>`}
       <h3>Input</h3><div class="message">${t.input_preview ? html`<p class="pre">${t.input_preview}</p>` : html`<span class="muted">No input recorded.</span>`}</div>
       <h3>Output</h3><div class="message">${t.output_preview ? html`<${Markdown} text=${t.output_preview}/>` : html`<span class="muted">No output recorded.</span>`}</div>
       <p class="muted small">PII is redacted. Previews hold the first 500 characters.</p>

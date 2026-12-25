@@ -66,7 +66,7 @@ Team admin token: may read and patch only its own team (not budgets or shadow tr
 UI: `GET /` on the control service. MCP: `python -m tomato.mcp_server` (stdio) and `/mcp` on control.
 
 ## Trace fields
-`request_id, correlation_id, team_id, route, policy, provider, model, prompt_name, prompt_version, prompt_tokens, completion_tokens, cost_inr, latency_ms, ttft_ms, overhead_ms, cache_hit, fallback, attempts[{provider, model, status, error, ms}], status, error_type, stream, input_preview, output_preview, created_at, cache, variant` (previews are redacted).
+`request_id, correlation_id, team_id, route, policy, provider, model, prompt_name, prompt_version, prompt_tokens, completion_tokens, cost_inr, latency_ms, ttft_ms, overhead_ms, cache_hit, fallback, attempts[{provider, model, status, error, ms}], status, error_type, stream, input_preview, output_preview, created_at, cache, variant, tool_calls[{name, arguments}], tool_results[{name, result}]` (previews and tool steps are redacted).
 
 ## Agent
 `POST {agent}/chat` `{session_id, message}` -> `{reply, tool_calls:[{name, arguments, result}], correlation_id}`. Tools: `get_order`, `check_refund_eligibility`, `calculate_refund_amount`, `create_refund_request`. A refund is created only after the customer replies with a short plain yes in the message right after the offer; repeating it returns the same refund id. `GET {agent}/orders` lists mock orders: `12345` eligible (delivered 3 days ago, Rs 499), `67890` ineligible (delivered 40 days ago), `24680` not yet delivered, `99999` missing. With `AGENT_TOKEN` set, `/chat` and `/orders` need `Authorization: Bearer <AGENT_TOKEN>`. A session is limited to 20 turns (429).
