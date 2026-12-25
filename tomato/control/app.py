@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..bodylimit import BodyLimit
-from .. import config, db, errors, guardrails, mcp_server, queries, routing
+from .. import config, db, errors, guardrails, logs, mcp_server, queries, routing
 
 _mcp_app = mcp_server.mcp.streamable_http_app()
 
@@ -28,6 +28,8 @@ async def lifespan(app):
 
 app = FastAPI(title="Tomato AI Control Plane", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(BodyLimit)
+logs.setup("control")
+logs.request_logger(app)
 errors.install(app)
 
 
@@ -366,7 +368,11 @@ async def get_eval(run_id: int):
     row = await app.state.pool.fetchrow("SELECT * FROM eval_runs WHERE id=$1", run_id)
     if not row:
         raise HTTPException(404, "no such run")
-    return _run(row)
+    results = await app.state.pool.fetch(
+        "SELECT case_index, version, model, passed, schema_valid, latency_ms, cost_inr::float8 cost_inr, output, error "
+        "FROM eval_results WHERE run_id=$1 ORDER BY version, model, case_index", run_id)
+    # the snapshot is what was submitted (cases, prompt messages, prices), so a run can be checked and repeated
+    return {**_run(row), "snapshot": row["snapshot"], "results": [dict(r) for r in results]}
 
 
 @app.get("/admin/traces")

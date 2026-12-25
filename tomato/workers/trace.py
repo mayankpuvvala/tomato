@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import asyncpg
 import redis.asyncio as redis_async
 
-from .. import config, db, heartbeat, tracing
+from .. import config, db, heartbeat, logs, tracing
 
 log = logging.getLogger("tomato.trace")
 GROUP = "writers"
@@ -33,6 +33,8 @@ async def write(pool, event):
 
 
 async def main():
+    logs.setup("trace-worker")
+    log.info("started")
     pool = await db.connect(size=5)
     redis = redis_async.from_url(config.TRACE_REDIS_URL, decode_responses=True)
     consumer = f"trace-{os.getpid()}"

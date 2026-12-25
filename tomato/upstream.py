@@ -113,14 +113,15 @@ def _tool_history(message, provider):
 
 
 class Stream:
-    """An open upstream SSE stream whose first chunk has already arrived."""
+    """An open upstream SSE stream that has already produced something the client can see."""
 
     def __init__(self, response, lines, first):
-        self.response, self._lines, self.first = response, lines, first
+        self.response, self._lines, self.first = response, lines, first  # first: the chunks read so far
         self._done = False
 
     async def chunks(self):
-        yield self.first
+        for chunk in self.first:
+            yield chunk
         try:
             async for chunk in _sse(self._lines):
                 yield chunk
@@ -158,6 +159,14 @@ async def _sse(lines):
     raise UpstreamError(502, "upstream stream ended early")
 
 
+def _visible(chunk):
+    choices = chunk.get("choices")
+    if not choices:
+        return True
+    return any(c.get("finish_reason") or any((c.get("delta") or {}).get(k) for k in ("content", "tool_calls", "refusal"))
+               for c in choices)
+
+
 async def open_stream(client, provider, payload, timeout):
     """Fails here (so the caller can still fall back) unless a first chunk is received."""
     try:
@@ -168,11 +177,16 @@ async def open_stream(client, provider, payload, timeout):
         if response.status_code != 200:
             raise _error(response, await response.aread())
         lines = response.aiter_lines()
-        first = await _sse(lines).__anext__()
+        # Read until there is something to show: a provider that dies after only announcing the role can still
+        # be replaced without the client noticing.
+        first = []
+        async for chunk in _sse(lines):
+            first.append(chunk)
+            if _visible(chunk):
+                break
+        if not first:
+            raise UpstreamError(502, "empty upstream stream")
         return Stream(response, lines, first)
-    except StopAsyncIteration:
-        await response.aclose()
-        raise UpstreamError(502, "empty upstream stream")
     except httpx.HTTPError as exc:
         await response.aclose()
         raise _transport(exc) from exc

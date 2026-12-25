@@ -3,7 +3,7 @@
 An OpenAI-compatible gateway between Tomato's product teams and LLM providers: routing and fallback, budgets and rate limits, PII redaction, a semantic cache, a prompt registry with evals, traces and a dashboard, and a refund agent that only talks to models through it.
 
 Demo script (copy-paste commands for the whole story): [docs/DEMO.md](docs/DEMO.md). Interface: [docs/SPEC.md](docs/SPEC.md).
-Design choices: [docs/DECISIONS.md](docs/DECISIONS.md). Status: [docs/PROGRESS.md](docs/PROGRESS.md), [docs/BLOCKERS.md](docs/BLOCKERS.md).
+System design diagrams: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Design choices: [docs/DECISIONS.md](docs/DECISIONS.md). Status: [docs/PROGRESS.md](docs/PROGRESS.md), [docs/BLOCKERS.md](docs/BLOCKERS.md).
 
 ## Deployment
 
@@ -93,6 +93,17 @@ Only `POST /v1/chat/completions` and `GET /v1/models` are provided (no embedding
 `reasoning_effort` is set by the gateway per model (`none` for Gemini, `low` for Groq), and the response's `model` is the
 model that answered.
 
+## Behaviour worth knowing
+
+- **Missing metrics.** `fastest` and `best_quality` use a built-in estimate per model (`tomato/config.py`) until a latency or an eval score has been measured; ties break on model name.
+- **Budget period.** Team token and INR budgets cover one calendar month, UTC.
+- **All providers rate limited** gives `429` with `Retry-After`; any other total failure gives `502`. Budget `429`s carry `x-should-retry: false`.
+- **One choice for JSON output.** With a JSON `response_format`, `n` is ignored.
+
+### Trace delivery
+
+Traces are best effort, and billing never depends on them (the ledger is written inline). Once an event is in the Redis stream delivery is at least once: the worker acknowledges only after the insert, and inserts are idempotent. An event can be lost before or around that: a full in-process queue or an unreachable Redis (counted in `tomato_trace_dropped_total`), and, not counted, a gateway crash or a shutdown that cannot flush within 2 s, trimming of the stream beyond 100,000 entries while the worker is down, or an event Postgres cannot store.
+
 ## Settings
 
 All from the environment (`.env.example` lists the usual ones; defaults in `tomato/config.py`).
@@ -113,6 +124,7 @@ All from the environment (`.env.example` lists the usual ones; defaults in `toma
 | `DEFAULT_RPM`, `DEFAULT_BUDGET_INR`, `RESERVATION_TTL_S`, `USD_INR` | 600, 5000, 300, 85 | limits and pricing |
 | `REQUEST_LOG`, `AUTH_CACHE_S` | `true`, 3 | one JSON log line per request (no content); seconds a key and team are cached |
 | `HOST`, `PORT`, `GATEWAY_PORT`, `CONTROL_PORT`, `AGENT_PORT`, `WEB_CONCURRENCY`, `DB_POOL`, `REDIS_POOL` | `0.0.0.0`, -, 8000, 8001, 8002, 1, 20, 200 | processes (`WEB_CONCURRENCY` and pools are for the gateway) |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL` | -, OpenAI URL | optional third provider, on only when the key is set |
 | `GATEWAY_URL`, `GEMINI_BASE_URL`, `GROQ_BASE_URL` | localhost, provider URLs | addresses |
 
 ## Metrics
@@ -126,7 +138,7 @@ process, so with several workers one scrape sees one of them.
 
 ## Walkthrough questions
 
-**Where does the hot path end?** At the response. Auth, limits, guardrails, cache, routing, the provider call and one ledger insert are inline. Traces, shadow calls and evals leave through Redis streams; a full queue drops events rather than delaying a request.
+**Where does the hot path end?** At the response. Auth, limits, guardrails, cache, routing, the provider call and one ledger insert are inline. Traces and shadow calls leave through Redis streams; a full queue drops events rather than delaying a request. Eval runs are not on the request path at all: they are queued in Postgres and picked up by the eval worker.
 
 **How does the circuit breaker open and close?** Per provider, state in Redis. Five consecutive failures (429, 5xx, timeout, auth; not a 400, 413 or 422, which point at the request) open it, and requests bypass that provider. After 30 s it is half open: one probe is let through; success closes it, failure reopens it. A stream counts as success only when it completes. If every breaker is open, one last-resort call is still tried.
 
@@ -172,7 +184,7 @@ Earlier run on 2026-12-23 on a Windows laptop (8 logical CPUs, one gateway proce
 
 *Gateway overhead* is the gateway's own measure (time to response headers minus time waiting on the provider). *Added time to first byte* compares with calling the mock directly at the same concurrency.
 
-The bottleneck in the laptop run was CPU contention in one Python process: throughput stayed near 50-57 requests/s from 10 to 50 streams while latency grew. Not measured: several workers.
+The bottleneck in the laptop run was CPU contention in one Python process: throughput stayed near 50-57 requests/s from 10 to 50 streams while latency grew. Several workers were measured later, on Railway (the table above).
 
 ## Limitations
 
