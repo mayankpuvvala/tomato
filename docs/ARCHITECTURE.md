@@ -235,7 +235,7 @@ Code: `tomato/agent`. It has no provider key; it can only reach the gateway.
           create_refund_request      <-- refused by CODE without that yes
                                          same order twice: same refund id
 
- every model call of one turn shares one correlation id --> visible in Traces
+ every model call of one conversation shares one correlation id --> visible in Traces
 ```
 
 ## 10. Where it runs (Railway)
