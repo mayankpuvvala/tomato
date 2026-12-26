@@ -2,7 +2,7 @@
 
 One OpenAI-compatible gateway between Tomato's product teams and AI providers (Gemini, Groq, OpenAI), with a dashboard and a refund agent built on top of it.
 
-**Live: https://control-production-5daa0592.up.railway.app**
+**Live: https://tomato-ai.up.railway.app**
 
 Try the gateway and the refund agent on the front page, then open the dashboard (read-only, no password).
 
