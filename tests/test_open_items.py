@@ -1,13 +1,14 @@
 """The items left open after the audit: embedding budget hold, /v1/models auth, romanized Hindi digits,
 provider-failure counting, per-team A/B figures, stricter eval grading and run-once migrations."""
 import asyncio
+import json
 
 import asyncpg
 import httpx
 import pytest
 
 from helpers import GROQ, NO_CACHE, admin, chat, make_team, ok, user, wait_for
-from tomato import db, guardrails
+from tomato import db, guardrails, queries
 from tomato.workers.evals import grade
 
 
@@ -43,8 +44,16 @@ def test_simulated_failures_are_not_provider_failures(stack, healed):
     team = make_team(stack)
     ok(chat(stack, team["api_key"], model="auto", headers={**NO_CACHE, "X-Tomato-Chaos": "fail-provider=groq"}))
 
+    async def read():  # the admin API reports all teams together, so ask the query for this team alone
+        conn = await asyncpg.connect(stack.pg.get_uri())
+        await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
+        try:
+            return await queries.stats(conn, 24, team["id"])
+        finally:
+            await conn.close()
+
     def stats():
-        found = ok(admin(stack, "GET", f"/admin/stats?team_id={team['id']}"))
+        found = asyncio.run(read())
         return found if found["requests"] >= 1 else None
 
     assert wait_for(stats)["provider_failures"] == {}
