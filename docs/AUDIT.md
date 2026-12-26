@@ -54,7 +54,7 @@ pending**, so nothing below is verified on a deployment.
 | Health checks | PARTLY | gateway, control, agent `/healthz` 200 | workers none; Compose has no check for control or workers |
 | OpenAI-compatible errors | PARTLY | gateway yes | control: `{"detail":"invalid admin token"}`; agent: `{"detail":[...]}` |
 | Compatibility limitations | PARTLY | `functions`, `function_call`, `logprobs`, `logit_bias` now 400 `unsupported_parameter` (`check_body`) | not written in README; `user` accepted and dropped |
-| Migrations | MET (minimal) | `tomato/sql/schema.sql:91` `ADD COLUMN IF NOT EXISTS`; `tests/test_control_gaps.py:53` | |
+| Migrations | MET | `tomato/sql/migrations/`, run once each (`tomato/db.py`); `tests/test_open_items.py`, `tests/test_control_gaps.py:53` | |
 | Seed data | MET | `scripts/seed_demo.py` run twice on mock: created, then reset | |
 | Cancelled streams defined | PARTLY | code and tests only | one paragraph in DECISIONS |
 | Cache only explicitly eligible | PARTLY (minor) | "Where is my food?" and "parcel for Ravi Kumar" now bypass | still a deny list |

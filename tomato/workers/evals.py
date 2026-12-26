@@ -33,12 +33,16 @@ async def ask(client, body, attempts=4):
         await asyncio.sleep(min(20, 2 ** (attempt + 1)))
 
 
+def follows_schema(case, output):
+    return guardrails.validate_json(output, case.get("schema"))[1] is None
+
+
 def grade(case, output):
     expected, how = str(case.get("expected", "")), case.get("match", "contains")
     if how == "exact":
         return output.strip().casefold() == expected.strip().casefold()
-    if how == "json_schema":
-        return guardrails.validate_json(output, case.get("schema"))[1] is None
+    if how == "json_schema":  # the right shape is not enough when the case also says what the answer must contain
+        return follows_schema(case, output) and expected.casefold() in output.casefold()
     return expected.casefold() in output.casefold()
 
 
@@ -55,18 +59,18 @@ async def run_eval(pool, client, run):
                 if case.get("input"):
                     body["messages"] = [{"role": "user", "content": case["input"]}]
                 output = latency = spent = error = None
-                ok = False
+                ok = valid = False
                 schema_case = case.get("match") == "json_schema"
                 try:
                     output, latency, spent = await ask(client, body)
                     ok = grade(case, output)
+                    valid = schema_case and follows_schema(case, output)
                     latencies.append(latency)
                     cost += spent
                 except Exception as exc:
                     error, errors = str(exc)[:300], errors + 1
                 passed += ok
-                # For these cases passing is exactly "the output satisfies the schema"; a failed call counts against it.
-                schema_valid = ok if schema_case else None
+                schema_valid = valid if schema_case else None  # a failed call counts against compliance
                 schema_cases += schema_case
                 schema_ok += bool(schema_valid)
                 await pool.execute(

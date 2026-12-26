@@ -65,7 +65,10 @@ def _years_or_range(value):
     return (len(groups) == 3 and (all(g[:2] in ("19", "20") for g in groups) or all(g.endswith("00") for g in groups)))
 
 
-_EN_WORD = "(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
+# English number words, and Hindi ones written in English letters. "do" and "sat" are English words too, but only
+# a run that stands for 10 or more digits counts.
+_EN_WORD = ("(?:zero|oh|one|two|three|four|five|six|seven|eight|nine|shunya|shoonya|sifar|ek|do|teen|tin|"
+            "chaar|char|paanch|panch|chhah|chhe|che|chah|saat|sat|aath|ath|nau)")
 _EN_SPOKEN = re.compile(rf"(?<![A-Za-z])(?i:(?:(?:(?:double|triple)[\s-]*)?{_EN_WORD}(?![A-Za-z])[\s,-]*){{4,}})")
 
 

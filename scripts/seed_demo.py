@@ -28,13 +28,13 @@ VERSIONS = [
     [{"role": "system", "content": "You are Tomato's support assistant. Reply with JSON only: {\"answer\": string}."},
      {"role": "user", "content": "{{question}}"}],
 ]
-DATASET = "demo-support-questions"
+DATASET = "demo-support-questions-v2"
 ANSWER_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
 CASES = [
     {"variables": {"question": "How do I track a delivery?"}, "expected": "track", "match": "contains"},
     {"variables": {"question": "What are the refund rules for a late order?"}, "expected": "refund", "match": "contains"},
-    {"variables": {"question": "Reply with a JSON object that has an answer field: what is Tomato?"},
-     "match": "json_schema", "schema": ANSWER_SCHEMA},
+    {"variables": {"question": "Reply with a JSON object that has an answer field: what does Tomato deliver?"},
+     "match": "json_schema", "schema": ANSWER_SCHEMA, "expected": "food"},
 ]
 
 
