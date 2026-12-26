@@ -161,7 +161,7 @@ process, so with several workers one scrape sees one of them.
 Two tools, both 50 concurrent streams and 500 requests against the mock provider with 100 ms delay:
 `python scripts/loadtest.py` and [`scripts/k6.js`](scripts/k6.js) (`k6 run -e GATEWAY_URL=... -e MOCK_URL=... scripts/k6.js`; needs eval hooks on).
 
-**The target (p95 overhead < 50 ms at 50 streams) was met in 38 of 40 Railway runs with 16 gateway workers; CI (one worker) and laptop (one process) runs miss it.**
+**The target (p95 overhead < 50 ms at 50 streams) is met on most Railway runs but not on the live gateway:** 36 of 40 runs on a temporary copy with a mock provider (2026-12-26), 0 of 3 on the live gateway with OpenAI. CI (one worker) and laptop (one process) runs also miss it.
 
 CI run 51326690652, GitHub runner (Linux, 2 logical CPUs, real Postgres and Redis in Compose, one gateway worker, load generator and mock on the same machine):
 
@@ -172,7 +172,9 @@ CI run 51326690652, GitHub runner (Linux, 2 logical CPUs, real Postgres and Redi
 
 In the `loadtest.py` run, added time to first byte against calling the mock directly was 211 ms p50 and 844 ms p95.
 
-On Railway (Linux, 8 logical CPUs, 16 gateway workers, mock provider with 100 ms delay, 50 streams, 500 requests, 0 errors), **overhead p95 was under 50 ms in 38 of 40 runs** (two batches of 20, median p95 10 and 11 ms). The two misses were consecutive runs (359 and 185 ms) with no code or setting change, probably the shared host. With 8 workers the same code passed 6 and 11 of 20. These runs used temporary copies of the gateway with a mock provider; the live gateway has the same worker and pool settings but was not load-tested, because that would use up the real providers' free quotas. Every run: [docs/loadtest-railway.md](docs/loadtest-railway.md).
+On Railway on 2026-12-26 (a temporary project with its own Postgres and Redis, 8 logical CPUs, 16 gateway workers, mock provider with 100 ms delay, 50 streams, 500 requests per run), **overhead p95 was under 50 ms in 36 of 40 runs** with 0 errors (two batches: 16 of 20 and 20 of 20, median p95 34 and 28 ms; worst run 75 ms).
+
+On the **live gateway** with real OpenAI calls (`gpt-4o-mini`, 50 streams, 3 runs of 500, load sent from a laptop) all 1,500 requests succeeded, overhead p50 was 7 to 9 ms and p95 was **255, 142 and 74 ms**, so the target was not met. The cause was not investigated. Every run: [docs/loadtest-railway.md](docs/loadtest-railway.md).
 
 Earlier run on 2026-12-23 on a Windows laptop (8 logical CPUs, one gateway process, in-memory stand-in for Redis, everything on one machine), taken before later changes to the streaming path:
 
