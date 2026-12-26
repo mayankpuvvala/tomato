@@ -53,7 +53,7 @@ client.chat.completions.create(model="auto", messages=[{"role": "user", "content
 
 | 50 concurrent streams, 500 requests | Gateway overhead p95 |
 |---|---|
-| Live gateway, real OpenAI calls, after one warm-up round (1 run, 2026-12-26) | **11 ms** |
+| Live gateway, real OpenAI calls, after one warm-up round (2 runs, 2026-12-26 to 27) | **11 and 32 ms** |
 | Temporary Railway copy, mock provider (2026-12-26) | under 50 ms in 36 of 40 runs |
 
 Every run and setup: [docs/loadtest-railway.md](docs/loadtest-railway.md). `python -m pytest` runs the whole stack against mock providers; [CI](.github/workflows/ci.yml) also builds and smoke-tests the Docker Compose stack.

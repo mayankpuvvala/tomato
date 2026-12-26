@@ -118,3 +118,5 @@ Earlier run on 2026-12-23 on a Windows laptop (8 logical CPUs, one gateway proce
 *Gateway overhead* is the gateway's own measure (time to response headers minus time waiting on the provider). *Added time to first byte* compares with calling the mock directly at the same concurrency.
 
 The bottleneck in the laptop run was CPU contention in one Python process: throughput stayed near 50-57 requests/s from 10 to 50 streams while latency grew. Several workers were measured later, on Railway (the table above).
+
+Second warm run after the front page was deployed (2026-12-27): p50 10.1 ms, p95 32.1 ms, 500 of 500 OK, 43 requests/s.

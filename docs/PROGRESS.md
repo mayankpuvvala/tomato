@@ -6,7 +6,7 @@ IN PROGRESS: nothing.
 
 NOT DONE: nothing required by the brief. OpenAI is live as a third provider (2026-12-26).
 
-G2 (p95 < 50 ms at 50 streams): 11 ms on the warmed live gateway (one run of 500 with OpenAI). Every run and setup: [loadtest-railway.md](loadtest-railway.md).
+G2 (p95 < 50 ms at 50 streams): 11 and 32 ms on the warmed live gateway (two runs of 500 with OpenAI). Every run and setup: [loadtest-railway.md](loadtest-railway.md).
 
 BLOCKED: see [BLOCKERS.md](BLOCKERS.md).
 
