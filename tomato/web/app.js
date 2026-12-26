@@ -5,8 +5,6 @@ const {useState, useEffect, useCallback, useRef, useMemo} = React;
 
 const store = (area, key, value) => { try { return value === undefined ? area.getItem(key) : area.setItem(key, value); } catch { return null; } };
 let token = store(sessionStorage, 't') || '';
-let theme = store(localStorage, 'theme') === 'light' ? 'light' : 'dark';
-document.documentElement.dataset.theme = theme;
 
 async function api(path, method = 'GET', body) {
   const r = await fetch(path, {method, headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'}, body: body && JSON.stringify(body)});
@@ -112,92 +110,83 @@ function largest(data, limit, noun) {
   const rest = sorted.slice(limit);
   return [...sorted.slice(0, limit), {name: rest.length + ' other ' + noun, value: rest.reduce((t, d) => t + d.value, 0), other: true}];
 }
-const clock = t => new Date(t * 1000).toLocaleTimeString([], {hour12: false});
-const TICKS = [1, 5, 10, 15, 30, 60, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400, 172800];
-/* uPlot wrapper (uPlot builds its own DOM; we pass it numbers and fixed labels only). */
-function Chart({data, series, bars, themeName}) {
-  const box = useRef(null), tip = useRef(null), plot = useRef(null), latest = useRef(data);
-  latest.current = data;
-  useEffect(() => {
-    const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-    const axis = {stroke: css('--muted-foreground'), grid: {stroke: css('--border'), width: 1}, ticks: {show: false}, font: '11px system-ui'};
-    const hover = u => {
-      const i = u.cursor.idx, el = tip.current;
-      if (i == null || !el) { if (el) el.hidden = true; return; }
-      const parts = series.map((s, j) => u.data[j + 1][i] == null ? null : s.label + ' ' + Math.round(u.data[j + 1][i])).filter(Boolean);
-      el.hidden = !parts.length;
-      el.textContent = clock(u.data[0][i]) + '  ' + parts.join('  |  ');
-    };
-    const u = new uPlot({
-      width: box.current.clientWidth || 600, height: 210, legend: {show: false}, cursor: {y: false}, hooks: {setCursor: [hover]},
-      scales: {y: {range: (_, min, max) => [0, max > 0 ? max * 1.15 : 1]}},
-      axes: [{...axis, space: 80, incrs: TICKS, values: (_, ticks) => ticks.map(t => ticks[ticks.length - 1] - ticks[0] < 86400 ? clock(t) : new Date(t * 1000).toLocaleDateString([], {day: 'numeric', month: 'short'}) + ' ' + clock(t).slice(0, 5))}, {...axis, size: 52}],
-      series: [{}, ...series.map(s => ({label: s.label, stroke: css(s.color), width: bars ? 0 : 1.75, spanGaps: false, points: {show: !bars, size: 4},
-        ...(bars ? {paths: uPlot.paths.bars({size: [0.7, 24]}), fill: css(s.color)} : {})}))],
-    }, latest.current, box.current);
-    plot.current = u;
-    const resize = new ResizeObserver(() => box.current && u.setSize({width: box.current.clientWidth, height: 210}));
-    resize.observe(box.current);
-    return () => { resize.disconnect(); u.destroy(); plot.current = null; };
-  }, [themeName]);
-  useEffect(() => { if (plot.current) plot.current.setData(data); }, [data]);
-  return html`<div class="chartwrap"><div class="charttop"><div class="legend">${series.map(s => html`<span key=${s.label}><i style=${{background: 'var(' + s.color + ')'}}></i>${s.label}</span>`)}</div>
-    <div class="tip mono" ref=${tip} hidden></div></div><div class="chart" ref=${box}></div></div>`;
+/* Small inline charts, drawn as SVG from numbers only. */
+const path = (values, w, h, max) => values.map((v, i) => (i ? 'L' : 'M') + (values.length < 2 ? 0 : i / (values.length - 1) * w).toFixed(1) + ' ' + (h - (max ? v / max : 0) * (h - 4) - 2).toFixed(1)).join(' ');
+function Spark({values}) {
+  const max = Math.max(...values, 0);
+  return html`<svg class="spark" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
+    <path class="fill" d=${path(values, 100, 32, max) + ' L100 32 L0 32 Z'}/><path class="line" d=${path(values, 100, 32, max)}/></svg>`;
 }
+function Area({rows}) {
+  const total = rows.map(r => r.latency_ms || 0), over = rows.map(r => r.overhead_ms || 0);
+  const sorted = [...total].sort((a, b) => a - b), max = Math.max(sorted[Math.floor(sorted.length * .97)] || 1, 1);
+  const clip = v => Math.min(v, max);
+  return html`<div class="area"><div class="legend"><span><i class="k1"></i>Total</span><span><i class="k2"></i>Gateway overhead</span></div>
+    <div class="areabox"><div class="yaxis">${[max, max * .5, 0].map(v => html`<span key=${v}>${Math.round(v)} ms</span>`)}</div>
+    <svg viewBox="0 0 600 220" preserveAspectRatio="none" role="img" aria-label="Latency of the latest requests">
+      ${[2, 110, 218].map(y => html`<line key=${y} x1="0" x2="600" y1=${y} y2=${y}/>`)}
+      <path class="f1" d=${path(total.map(clip), 600, 220, max) + ' L600 220 L0 220 Z'}/><path class="l1" d=${path(total.map(clip), 600, 220, max)}/>
+      <path class="f2" d=${path(over.map(clip), 600, 220, max) + ' L600 220 L0 220 Z'}/><path class="l2" d=${path(over.map(clip), 600, 220, max)}/></svg></div></div>`;
+}
+function Donut({data}) {
+  const total = data.reduce((t, d) => t + d.value, 0);
+  let at = 25;
+  return html`<div class="donut"><svg viewBox="0 0 42 42" role="img" aria-label="Requests by provider"><circle class="ring" cx="21" cy="21" r="15.915"/>
+      ${data.map((d, i) => { const part = d.value / total * 100, el = html`<circle key=${d.name} class=${'seg s' + i} cx="21" cy="21" r="15.915" strokeDasharray=${part + ' ' + (100 - part)} strokeDashoffset=${at}/>`; at -= part; return el; })}
+      <text x="21" y="21">${total}</text><text class="cap" x="21" y="26">requests</text></svg>
+    <ul>${data.map((d, i) => html`<li key=${d.name}><i class=${'s' + i}></i><span>${d.name}</span><b>${Math.round(d.value / total * 100)}%</b></li>`)}</ul></div>`;
+}
+const Kpi = ({label, value, unit, icon, hint, values, k}) => html`<div class=${'card kpi k' + k}>
+  <div class="kpitop"><span class="tilei"><${Icon} name=${icon}/></span><span class="muted">${label}</span></div>
+  <div class="value">${value}${unit && html`<small>${unit}</small>`}</div><div class="hint muted">${hint}</div><${Spark} values=${values}/></div>`;
 
 /* ---- views ---- */
 const WINDOWS = [[1, '1h'], [24, '24h'], [168, '7d']];
-function Dashboard({themeName}) {
-  const [hours, setHours] = useState(24), [allSpend, setAllSpend] = useState(false);
+function Dashboard({go}) {
+  const [hours, setHours] = useState(24);
   const [s, , error] = useLoad('/admin/stats?hours=' + hours, 5000);
   const [traces] = useLoad('/admin/traces?limit=500', 5000);
-  const series = useMemo(() => {
+  const [teams] = useLoad('/admin/teams');
+  const view = useMemo(() => {
     const since = Date.now() / 1000 - hours * 3600;
-    const rows = (traces || []).map(t => ({...t, ts: seconds(t.created_at)})).filter(t => t.ts >= since).sort((a, b) => a.ts - b.ts);
-    if (!rows.length) return null;
-    const first = rows[0].ts, last = rows[rows.length - 1].ts, size = Math.max(60, Math.ceil((last - first) / 24));
-    // at least 12 buckets: with fewer points uPlot stretches the time axis over years
-    const end = Math.floor(last / size) * size, count = Math.max(12, (end - Math.floor(first / size) * size) / size + 1);
-    const start = end - (count - 1) * size;
-    const x = Array.from({length: count}, (_, i) => start + i * size), y = x.map(() => 0);
-    rows.forEach(r => { y[Math.floor((r.ts - start) / size)] += 1; });
-    // an empty point in every long quiet spell, so no line is drawn across it
-    const quiet = Math.max(60, (last - first) / 30), lx = [], total = [], overhead = [];
-    rows.forEach((r, i) => {
-      if (i && r.ts - rows[i - 1].ts > quiet) { lx.push((r.ts + rows[i - 1].ts) / 2); total.push(null); overhead.push(null); }
-      lx.push(r.ts); total.push(r.latency_ms ?? null); overhead.push(r.overhead_ms ?? null);
-    });
-    return {total: rows.length, volume: [x, y], latency: [lx, total, overhead]};
+    const rows = (traces || []).filter(t => seconds(t.created_at) >= since).sort((a, b) => seconds(a.created_at) - seconds(b.created_at));
+    const size = Math.max(1, Math.ceil(rows.length / 24)), chunks = [];
+    for (let i = 0; i < rows.length; i += size) chunks.push(rows.slice(i, i + size));
+    const each = f => chunks.length ? chunks.map(f) : [0, 0];
+    const avg = (c, key) => c.reduce((t, r) => t + (r[key] || 0), 0) / c.length;
+    const by = {};
+    rows.forEach(r => { const p = r.cache_hit ? 'cache' : r.provider; if (!p) return; const g = by[p] || (by[p] = {name: p, value: 0, ms: 0}); g.value += 1; g.ms += r.latency_ms || 0; });
+    return {rows, latest: rows.slice(-6).reverse(), providers: Object.values(by).sort((a, b) => b.value - a.value),
+      spark: {count: each((c, i) => rows.slice(0, (i + 1) * size).length), p50: each(c => avg(c, 'latency_ms')), over: each(c => avg(c, 'overhead_ms')),
+        errors: each(c => c.filter(r => r.status >= 500).length), cache: each(c => c.filter(r => r.cache_hit).length), fallback: each(c => c.filter(r => r.fallback).length)}};
   }, [traces, hours]);
-  if (!s) return error ? html`<${Err} error=${error}/>` : html`<div class="bento">${[0, 1, 2, 3, 4, 5].map(i => html`<div class="card span2" key=${i}><${Skeleton} lines=${2}/></div>`)}</div>`;
+  if (!s) return error ? html`<${Err} error=${error}/>` : html`<div class="bento">${[0, 1, 2].map(i => html`<div class="card span4" key=${i}><${Skeleton} lines=${3}/></div>`)}</div>`;
   const label = WINDOWS.find(w => w[0] === hours)[1];
-  const failures = Object.entries(s.provider_failures);
   const grouped = {};
   s.spend_by_team.forEach(t => { const name = t.team === 'platform-internal' ? 'Platform (evals, shadow)' : t.team.startsWith('eval-') ? 'Test teams (eval-*)' : t.team;
     grouped[name] = (grouped[name] || 0) + t.cost_inr; });
   const spend = Object.entries(grouped).map(([name, value]) => ({name, value}));
   const totalSpend = spend.reduce((t, d) => t + d.value, 0);
-  const errorTone = s.error_rate >= 0.01 ? 'bad' : s.errors > 0 ? 'warn' : '';
+  const names = Object.fromEntries((teams || []).map(t => [t.id, t.name]));
   return html`<${Err} error=${error}/>
   <div class="pagehead"><p class="muted"><span class="pulse"></span>Live, refreshed every 5 seconds</p>
     <${Segment} label="Time window" value=${hours} options=${WINDOWS} onChange=${setHours}/></div>
+  <div class="kpis">
+    <${Kpi} k=${1} label=${'Requests (' + label + ')'} value=${s.requests.toLocaleString()} icon="activity" hint=${'INR ' + n(totalSpend, 2) + ' spent'} values=${view.spark.count}/>
+    <${Kpi} k=${2} label="p95 latency" value=${n(s.p95_ms, 0)} unit="ms" icon="gauge" hint=${'p50 ' + n(s.p50_ms, 0) + ' ms, end to end'} values=${view.spark.p50}/>
+    <${Kpi} k=${3} label="Cache hit rate" value=${n(s.cache_hit_rate * 100, 1) + '%'} icon="database" hint="of cache lookups" values=${view.spark.cache}/>
+    <${Kpi} k=${4} label="Error rate" value=${n(s.error_rate * 100, 2) + '%'} icon="triangle-alert" hint=${s.errors + ' server errors, ' + s.fallbacks + ' fallbacks'} values=${view.spark.errors}/>
+  </div>
   <div class="bento">
-    <${Stat} label=${'Requests (' + label + ')'} value=${s.requests.toLocaleString()} icon="activity" hint=${'INR ' + n(totalSpend, 2) + ' spent'}/>
-    <${Stat} label="p50 latency" value=${n(s.p50_ms, 0)} unit="ms" icon="timer" hint="end to end"/>
-    <${Stat} label="p95 latency" value=${n(s.p95_ms, 0)} unit="ms" icon="gauge" hint="end to end"/>
-    <${Stat} label="Error rate" value=${n(s.error_rate * 100, s.errors && s.error_rate < 0.001 ? 2 : 1) + '%'} icon="triangle-alert" tone=${errorTone}
-      hint=${s.errors ? s.errors + ' server error' + (s.errors === 1 ? '' : 's') : 'no server errors'}/>
-    <${Stat} label="Cache hit rate" value=${n(s.cache_hit_rate * 100, 1) + '%'} icon="database" hint="of cache lookups"/>
-    <${Stat} label="Fallbacks" value=${s.fallbacks} icon="shuffle" hint="other provider used"/>
-    <${Card} title="Latency per request" note=${series ? 'Last ' + series.total + ' traces, ms' : 'ms'} span=${8}>
-      ${series ? html`<${Chart} themeName=${themeName} data=${series.latency} series=${[{label: 'Total', color: '--chart-1'}, {label: 'Gateway overhead', color: '--chart-2'}]}/>` : html`<${Empty} icon="activity" title="No requests yet">Send a request through the gateway and it shows up here.<//>`}<//>
-    <${Card} title="Spend by team" note=${'INR, last ' + label} span=${4}
-      action=${spend.length > 9 && html`<button type="button" class="btn sm ghost" onClick=${() => setAllSpend(!allSpend)}>${allSpend ? 'Top 8' : 'All ' + spend.length}</button>`}>
-      ${spend.length ? html`<div class="barscroll"><${BarList} data=${largest(spend, allSpend ? spend.length : 8, 'teams')} format=${v => n(v, 4)}/></div>` : html`<${Empty} icon="coins" title="No spend yet"/>`}<//>
-    <${Card} title="Request volume" note="Requests per interval, same traces" span=${8}>
-      ${series ? html`<${Chart} bars themeName=${themeName} data=${series.volume} series=${[{label: 'Requests', color: '--chart-2'}]}/>` : html`<${Empty} icon="chart-column" title="No requests yet"/>`}<//>
-    <${Card} title="Provider failures" note=${'Failed attempts, last ' + label} span=${4}>
-      ${failures.length ? html`<div class="barscroll"><${BarList} data=${largest(failures.map(([name, value]) => ({name, value})), 8, 'providers')} format=${v => v}/></div>` : html`<${Empty} icon="circle-check" title="No provider failures"/>`}<//>
+    <${Card} title="Latency" note=${'Latest ' + Math.min(view.rows.length, 80) + ' requests'} span=${8}>
+      ${view.rows.length > 1 ? html`<${Area} rows=${view.rows.slice(-80)}/>` : html`<${Empty} icon="activity" title="No requests yet"/>`}<//>
+    <${Card} title="Who answered" note=${'Latest ' + view.rows.length + ' requests'} span=${4}>
+      ${view.providers.length ? html`<${Donut} data=${view.providers}/>` : html`<${Empty} icon="activity" title="No requests yet"/>`}<//>
+    <${Card} title="Recent requests" note="Newest first" span=${8} action=${html`<button type="button" class="btn sm" onClick=${() => go('Traces')}>All traces</button>`}>
+      <${Table} rows=${view.latest} cols=${[['Time', t => stamp(t.created_at)], ['Team', t => names[t.team_id] || 'team ' + t.team_id], ['Model', t => t.model || '-'],
+        ['Status', t => html`<${Badge} tone=${t.status >= 500 ? 'bad' : t.status >= 400 ? 'warn' : 'ok'}>${t.status}<//>`], ['Latency', t => n(t.latency_ms, 0) + ' ms', 'num'], ['INR', t => n(t.cost_inr, 5), 'num']]}/><//>
+    <${Card} title="Spend by team" note=${'INR, last ' + label} span=${4}>
+      ${spend.length ? html`<div class="barscroll"><${BarList} data=${largest(spend, 6, 'teams')} format=${v => n(v, 4)}/></div>` : html`<${Empty} icon="coins" title="No spend yet"/>`}<//>
     ${s.ab.length > 0 && html`<${Card} title="A/B routing" note="Traffic split per variant" span=${12}><${Table} rows=${s.ab} cols=${[['Team', r => r.team], ['Variant', r => html`<${Badge}>${r.variant}<//>`], ['Model', r => r.model], ['Requests', r => r.requests, 'num'],
       ['Latency ms', r => n(r.avg_latency_ms, 0), 'num'], ['Avg INR', r => n(r.avg_cost_inr, 5), 'num'], ['Errors', r => n(r.error_rate * 100, 1) + '%', 'num']]}/><//>`}
   </div>`;
@@ -549,8 +538,9 @@ function Landing({onExplore, onAdmin}) {
     <div class="pagehead"><div class="brand"><span class="logo"><${Icon} name="zap"/></span>Tomato AI Platform</div>
       <div class="actions"><button type="button" class="btn ghost" onClick=${onAdmin}>Admin sign in</button>
         <button type="button" class="btn primary" onClick=${onExplore}><${Icon} name="layout-dashboard"/>Open the dashboard</button></div></div>
-    <div><h1>One gateway between product teams and AI providers</h1>
-      <p class="muted">Try it below. The dashboard is open to view, with no password.</p></div>
+    <section class="hero"><p class="eyebrow">AI gateway, control plane and refund agent</p>
+      <h1>One gateway between product teams and AI providers</h1>
+      <p class="muted">Routing, fallback, budgets, guardrails, caching and traces behind one OpenAI-compatible API. Try it below. The dashboard is open to view, with no password.</p></section>
     <${TryIt}/>
     <div class="bento">${PARTS.map(([icon, title, text]) => html`<div class="card span4" key=${title}><div class="actions"><span class="chip"><${Icon} name=${icon}/></span><h2>${title}</h2></div><p class="muted">${text}</p></div>`)}</div>
     <p class="muted small">Source code and design notes: <a href="https://github.com/mayankpuvvala/tomato" target="_blank" rel="noreferrer">github.com/mayankpuvvala/tomato</a></p></main>`;
@@ -580,14 +570,14 @@ function Palette({commands, onClose}) {
 }
 
 const SUPER = {Dashboard: [Dashboard, 'layout-dashboard'], Teams: [Teams, 'users'], Prompts: [Prompts, 'file-text'], Evals: [Evals, 'flask-conical'], Shadow: [Shadow, 'shuffle'], Traces: [Traces, 'activity']};
+const NAV = [['Monitor', ['Dashboard', 'My team', 'Traces']], ['Manage', ['Teams', 'Prompts']], ['Improve', ['Evals', 'Shadow']], ['Demo', ['Try it']]];
 function App() {
   const [tab, setTab] = useState(''), [ok, setOk] = useState(!!token), [me, setMe] = useState(null), [loginError, setLoginError] = useState('');
-  const [palette, setPalette] = useState(false), [themeName, setTheme] = useState(theme), [toast, setToast] = useState(null);
+  const [palette, setPalette] = useState(false), [toast, setToast] = useState(null);
   notify = message => setToast({message, id: Date.now()});
   const [login, setLogin] = useState(location.hash === '#admin');
   const explore = () => { token = 'guest'; store(sessionStorage, 't', token); setLoginError(''); setOk(true); };
   const signOut = () => { setLogin(false); token = ''; sessionStorage.clear(); setMe(null); setTab(''); setPalette(false); setOk(false); };
-  const flipTheme = () => { const next = themeName === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = next; store(localStorage, 'theme', next); setTheme(next); };
   useEffect(() => { if (ok) api('/admin/me').then(setMe).catch(e => { setLoginError(e.message); signOut(); }); }, [ok]);
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(null), 5000); return () => clearTimeout(t); } }, [toast]);
   useEffect(() => {
@@ -609,18 +599,16 @@ function App() {
   const current = tabs[tab] ? tab : Object.keys(tabs)[0], View = tabs[current][0];
   const commands = [
     ...Object.keys(tabs).map(t => ({label: 'Go to ' + t, group: 'Navigation', icon: tabs[t][1], run: () => setTab(t)})),
-    {label: themeName === 'dark' ? 'Switch to light theme' : 'Switch to dark theme', words: ['theme', 'appearance'], group: 'Preferences', icon: themeName === 'dark' ? 'sun' : 'moon', run: flipTheme},
     {label: 'Sign out', words: ['logout'], group: 'Session', icon: 'log-out', run: signOut},
   ];
   return html`<div class="shell">
     <aside class="sidebar"><div class="brand"><span class="logo"><${Icon} name="zap"/></span><span>Tomato AI Platform</span></div>
-      <nav aria-label="Sections">${Object.keys(tabs).map(t => html`<button key=${t} class=${'navitem' + (t === current ? ' on' : '')} aria-current=${t === current ? 'page' : undefined} onClick=${() => setTab(t)}><${Icon} name=${tabs[t][1]}/>${t}</button>`)}</nav>
+      <nav aria-label="Sections">${NAV.map(([group, names]) => names.some(t => tabs[t]) && html`<div class="navgroup" key=${group}><h3>${group}</h3>${names.filter(t => tabs[t]).map(t => html`<button key=${t} class=${'navitem' + (t === current ? ' on' : '')} aria-current=${t === current ? 'page' : undefined} onClick=${() => setTab(t)}><${Icon} name=${tabs[t][1]}/>${t}</button>`)}</div>`)}</nav>
       <div class="foot"><p class="role muted">${token === 'guest' ? 'Read-only view' : me.role === 'super_admin' ? 'Platform admin' : 'Team admin'}</p>
-        <button class="navitem" onClick=${flipTheme}><${Icon} name=${themeName === 'dark' ? 'sun' : 'moon'}/>${themeName === 'dark' ? 'Light' : 'Dark'} theme</button>
         <button class="navitem" onClick=${signOut}><${Icon} name="log-out"/>${token === 'guest' ? 'Home' : 'Sign out'}</button></div></aside>
     <div class="content"><header class="topbar"><div><h1>${current}</h1><p class="muted sub">${SUBTITLE[current]}</p></div>
       <button class="btn search" onClick=${() => setPalette(true)}><${Icon} name="search"/><span>Search commands</span><kbd>Ctrl K</kbd></button></header>
-      <main><${View} key=${current} themeName=${themeName} go=${setTab}/></main></div>
+      <main><${View} key=${current} go=${setTab}/></main></div>
     ${palette && html`<${Palette} commands=${commands} onClose=${() => setPalette(false)}/>`}${toastBox}</div>`;
 }
 ReactDOM.createRoot(document.getElementById('root')).render(html`<${App}/>`);
