@@ -5,7 +5,7 @@
 Role: independent QA auditor. Only this file was written. Baseline: the original brief and master prompt, not only
 `docs/REQUIREMENTS.md`.
 
-**What was audited:** pushed commit `e4e1907` (CI run 51326690652: tests **303 passed**, Compose job passed).
+**What was audited:** pushed commit `6757cbd` (CI run 51326690652: tests **303 passed**, Compose job passed).
 **Snapshot warning:** `tomato/cache.py` (17:44) and `scripts/real_smoke.py` (17:32) changed after that commit and are not
 in that CI run.
 
@@ -81,11 +81,11 @@ pending**, so nothing below is verified on a deployment.
 
 M1, M2, M3, M8 (mock); chaos header, `/api/eval/team`, `/api/eval/providers`, unknown-model routing, hooks off by default;
 G3 shadow report; MCP (stdio and `/mcp`) and A/B routing locally; Devanagari and Hindi spoken digit redaction. The first
-audit's full tables are the version of this file committed in `d3ff4ad0`.
+audit's full tables are the version of this file committed in `7a339a5`.
 
 ## Targeted test run
 
 `pytest tests/test_backend_gaps.py tests/test_cache.py` on the working tree, including the 17:44 `cache.py` edit:
-**75 passed** in 308 s. The full suite was not re-run locally; the 303 passed figure is from CI on `e4e1907`. An earlier
+**75 passed** in 308 s. The full suite was not re-run locally; the 303 passed figure is from CI on `6757cbd`. An earlier
 local full run by this audit was cut off when the session ended, after showing at least one failure marker whose test was
 never identified.

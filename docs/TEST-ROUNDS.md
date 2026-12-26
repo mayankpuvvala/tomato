@@ -72,7 +72,7 @@ Expected 400/422 (404 for unknown ids). Actual 500 `Internal Server Error`. Also
 Real providers, any deployed URL, Docker Compose, MCP over stdio, a valid overhead measurement (the 50-stream run shared
 the laptop with the test suite, so its latency numbers are not reported).
 
-## Round 2 (2026-12-23, commit 9395eda)
+## Round 2 (2026-12-23, commit 03235f0)
 
 **Regression tests:** `tests/test_round1.py` covers the ten findings. `pytest tests/test_round1.py` -> **26 passed** in
 82.88 s. The full suite was not re-run this round.
@@ -107,7 +107,7 @@ the laptop with the test suite, so its latency numbers are not reported).
    provider failure. `tomato/gateway/app.py` `stream_response`, the `await settle()` after the chunk loop. Not introduced
    by this fix.
 
-## Round 3 (HEAD df2c0b0 plus the uncommitted working tree as of ~18:00: errors.py, heartbeat.py, 413 tracing)
+## Round 3 (HEAD a33c5d4 plus the uncommitted working tree as of ~18:00: errors.py, heartbeat.py, 413 tracing)
 
 Targeted runs only, mock providers: `test_round1.py` 26 passed, `test_backend_gaps.py` + `test_cache_names.py` 83 passed.
 Full suite not run by the tester.

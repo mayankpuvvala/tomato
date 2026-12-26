@@ -1,6 +1,6 @@
 # QA report (black box)
 
-Date: 2026-12-23. Role: qa-operator. No application code or tests were read or edited.
+Date: 2026-12-23. Black-box check. No application code or tests were read or edited.
 
 Setup: `tomato.devstack.DevStack` (temporary Postgres + Redis, all processes, mock providers) with `CB_COOLDOWN_S=4`.
 A second stack with `ENABLE_EVAL_HOOKS=false` was used for the hooks-off and refund-refusal checks. Both were stopped.

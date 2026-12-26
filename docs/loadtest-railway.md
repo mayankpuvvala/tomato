@@ -5,11 +5,11 @@
 
 | Batch | Code | Request log | Overhead p95 ms | Under 50 ms |
 |---|---|---|---|---|
-| 1 | e4e1907/df2c0b0 | on | 709, 85, 216 | 0/3 |
-| 2 | df2c0b0 | off | 25, 39, 29, 39 | 4/4 |
+| 1 | 6757cbd/a33c5d4 | on | 709, 85, 216 | 0/3 |
+| 2 | a33c5d4 | off | 25, 39, 29, 39 | 4/4 |
 | 3 | next commit | off | 231, 110, 141 | 0/3 |
 | 4 | next commit | off | 125, 161, 139, 175, 227 | 0/5 |
-| 5 (side by side) | df2c0b0 gateway | off | 118, 304, 205, 546 | 0/4 |
+| 5 (side by side) | a33c5d4 gateway | off | 118, 304, 205, 546 | 0/4 |
 | 6 (side by side) | newer gateway | off | 28, 21, 56, 24 | 3/4 |
 
 Batches 5 and 6 show the swings are not caused by the code change between them: the same old code that passed in
@@ -50,7 +50,7 @@ code and settings, which points to the shared host. Throughput differed between 
 mock and load generator (about 30 to 145 requests/s); the second 16-worker batch was the busiest (about 130) and
 all of it passed. Memory for the 16-worker gateway peaked at 1.33 GB.
 
-## Third round: current code (2026-12-26, commit ba9db54)
+## Third round: current code (2026-12-26, commit 17a2605)
 
 **Temporary copy.** Separate Railway project (deleted afterwards) with its own Postgres (pgvector) and Redis, mock provider
 (100 ms, 4 workers), gateway with 16 workers and `DB_POOL=4`, 50 streams, 500 requests per run, one load container doing
@@ -70,7 +70,7 @@ run, sent from a laptop. Overhead is the gateway's own `x-tomato-overhead-ms`.
 | 2 | 500/500 | 7.4 | 142.1 | 41.0 |
 | 3 | 500/500 | 8.9 | 73.7 | 43.2 |
 
-## Fourth round: why the live gateway missed (2026-12-26, commit 91afc4a)
+## Fourth round: why the live gateway missed (2026-12-26, commit b00171f)
 
 The live gateway had a limit of 1 vCPU and 1 GB for 16 workers (idle memory was already about 920 MB). The limit had
 been 8 vCPU until 2026-12-25. The temporary copies used for earlier rounds had no limit, which is why they passed.
