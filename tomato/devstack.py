@@ -51,7 +51,7 @@ class DevStack:
             "PYTHONPATH": str(ROOT), "HOST": "127.0.0.1", "DATABASE_URL": self.pg.get_uri(),
             "REDIS_URL": f"redis://127.0.0.1:{port['redis']}/0", "ENABLE_EVAL_HOOKS": "true",
             "ADMIN_TOKEN": self.admin_token, "INTERNAL_API_KEY": "tomato_team_internal_" + secrets.token_urlsafe(16),
-            "GATEWAY_URL": self.gateway, "GATEWAY_PORT": str(port["gateway"]), "CONTROL_PORT": str(port["control"]),
+            "GATEWAY_URL": self.gateway, "AGENT_URL": self.agent, "GATEWAY_PORT": str(port["gateway"]), "CONTROL_PORT": str(port["control"]),
             "AGENT_PORT": str(port["agent"]), "MOCK_PORT": str(port["mock"]), "AUTH_CACHE_S": "0",
             "AGENT_DB": str(self.dir / "orders.db"), "BACKOFF_BASE_S": "0.05",
             "HEARTBEAT_DIR": str(self.dir),

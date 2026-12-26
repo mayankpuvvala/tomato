@@ -1,4 +1,5 @@
 """Control plane API + admin UI. ADMIN_TOKEN is the super admin; each team also has a token limited to itself."""
+import asyncio
 import contextlib
 import hmac
 from pathlib import Path
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from ..bodylimit import BodyLimit
 from .. import config, db, errors, guardrails, logs, mcp_server, queries, routing
+from . import public
 
 _mcp_app = mcp_server.mcp.streamable_http_app()
 
@@ -21,6 +23,7 @@ _mcp_app = mcp_server.mcp.streamable_http_app()
 async def lifespan(app):
     app.state.pool = await db.connect(size=10)
     mcp_server.set_pool(app.state.pool)
+    app.state.demo_key, app.state.demo_lock = None, asyncio.Lock()
     async with mcp_server.mcp.session_manager.run():
         yield
     await app.state.pool.close()
@@ -31,6 +34,7 @@ app.add_middleware(BodyLimit)
 logs.setup("control")
 logs.request_logger(app)
 errors.install(app)
+app.include_router(public.router)
 
 
 @app.exception_handler(asyncpg.DataError)  # out-of-range numbers, NUL characters: the caller's mistake, not a 500
@@ -51,6 +55,10 @@ async def caller(request: Request):
     """None for the super admin, else the id of the only team this token may see."""
     token = _token(request)
     if _is_super(token):
+        return None
+    if token == "guest" and public.enabled():  # visitors of the public page: see everything, change nothing
+        if request.method != "GET":
+            raise HTTPException(403, "this is a read-only view")
         return None
     team_id = token and await app.state.pool.fetchval(
         "SELECT id FROM teams WHERE admin_token_hash=$1", db.hash_key(token))

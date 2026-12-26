@@ -96,6 +96,13 @@ def list_orders():
     return [dict(r) for r in db.execute("SELECT order_id, item, amount_inr, status, delivered_on FROM orders")]
 
 
+@app.get("/")
+def index():
+    """For people who open the agent's address in a browser."""
+    return {"service": "Tomato refund agent", "status": "running", "api": "POST /chat (needs the agent token)",
+            "health": "/healthz", "docs": "https://github.com/mayankpuvvala/tomato"}
+
+
 @app.get("/healthz")
 def healthz():
     return {"ok": True}

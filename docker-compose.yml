@@ -44,6 +44,11 @@ services:
   control:
     <<: *app
     command: ["python", "-m", "tomato.control"]
+    environment:
+      <<: *env
+      PUBLIC_DEMO: ${PUBLIC_DEMO:-false}   # public front page with try-it panels and a read-only dashboard
+      AGENT_URL: http://refund-agent:8002
+      AGENT_TOKEN: ${AGENT_TOKEN:-}
     ports: ["8001:8001"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8001/healthz')"]

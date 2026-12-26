@@ -95,3 +95,26 @@ been 8 vCPU until 2026-12-25. The temporary copies used for earlier rounds had n
 **Live gateway**, real OpenAI: p95 73 ms without warm-up after raising the limit; p95 11.2 ms (p50 4.5, 500 of 500 OK,
 40 requests/s) with a warm-up round, after also setting `DB_POOL_MIN=4`. One run each, so the effect of `DB_POOL_MIN`
 on its own was not measured.
+
+## Other setups
+
+CI run 51326690652, GitHub runner (Linux, 2 logical CPUs, real Postgres and Redis in Compose, one gateway worker, load generator and mock on the same machine):
+
+| Tool | Requests | Errors | Requests/s | Overhead p50 ms | p95 ms | p99 ms |
+|---|---|---|---|---|---|---|
+| `loadtest.py` | 500 | 0 | 49.1 | 43.9 | 119.6 | 161.9 |
+| k6 | 500 | 0 | - | 39.7 | 99.7 | 140.6 |
+
+In the `loadtest.py` run, added time to first byte against calling the mock directly was 211 ms p50 and 844 ms p95.
+
+Earlier run on 2026-12-23 on a Windows laptop (8 logical CPUs, one gateway process, in-memory stand-in for Redis, everything on one machine), taken before later changes to the streaming path:
+
+| Concurrent streams | Requests | Errors | Requests/s | Gateway overhead p50 ms | Gateway overhead p95 ms | Added time to first byte p95 ms |
+|---|---|---|---|---|---|---|
+| 1 | 100 | 0 | 8.2 | 6.4 | 7.2 | 13.0 |
+| 10 | 500 | 0 | 48.5 | 39.8 | 57.3 | 65.1 |
+| 50 | 500 | 0 | 56.5 | 233.9 | 399.2 | 557.9 |
+
+*Gateway overhead* is the gateway's own measure (time to response headers minus time waiting on the provider). *Added time to first byte* compares with calling the mock directly at the same concurrency.
+
+The bottleneck in the laptop run was CPU contention in one Python process: throughput stayed near 50-57 requests/s from 10 to 50 streams while latency grew. Several workers were measured later, on Railway (the table above).

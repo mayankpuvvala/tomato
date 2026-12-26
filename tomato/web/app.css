@@ -239,3 +239,16 @@ details pre { margin-top: 8px; max-height: none; }
   .two { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* public front page */
+.landing { max-width: 1180px; }
+.landing .brand { padding: 0; }
+.landing h1 { font-size: 26px; }
+.landing a { color: inherit; }
+.demo { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }
+.demo textarea { min-height: 70px; }
+.demo .btn.sm { height: auto; min-height: 28px; white-space: normal; text-align: left; }
+.chatlog { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow: auto; margin-bottom: 8px; }
+.chatlog .message.me { align-self: flex-end; background: var(--accent); }
+.demo ~ .message, .demo ~ .tags { margin-top: 10px; }
+@media (max-width: 900px) { .landing .span4, .landing .span6 { grid-column: span 12; } }

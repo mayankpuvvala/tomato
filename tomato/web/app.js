@@ -491,6 +491,71 @@ function MyTeam({id}) {
   <${Card} title="API keys"><${TeamKeys} id=${id} newKey/><//>`;
 }
 
+/* ---- public front page and try-it panels ---- */
+const post = (path, body) => fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+  .then(async r => { const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error((d.error && d.error.message) || d.detail || 'Request failed: ' + r.status); return d; });
+let waking;
+/* The first visit wakes the sleeping services; every panel shares that one call. */
+function useWake() {
+  const [state, set] = useState(null);
+  useEffect(() => { waking = waking || fetch('/api/demo/wake').then(r => r.ok ? r.json() : {}).catch(() => ({})); waking.then(set); }, []);
+  return state;
+}
+function Status() {
+  const s = useWake();
+  return html`<div class="tags" role="status">${[['gateway', 'Gateway'], ['agent', 'Refund agent'], ['control', 'Dashboard']].map(([k, l]) =>
+    html`<${Badge} key=${k} tone=${!s ? 'warn' : s[k] ? 'ok' : 'bad'}>${l}: ${!s ? 'starting...' : s[k] ? 'ready' : 'not answering'}<//>`)}</div>`;
+}
+const EXAMPLES = ['How long does a delivery usually take?', 'My phone is 9876543210, what do you do with it?', 'Give me gambling tips'];
+function GatewayDemo() {
+  const [text, setText] = useState(EXAMPLES[0]), [fail, setFail] = useState(''), [busy, setBusy] = useState(false), [out, setOut] = useState(null);
+  const send = e => { e.preventDefault(); if (!text.trim()) return; setBusy(true); setOut(null);
+    post('/api/demo/chat', {message: text, fail_provider: fail}).then(setOut, x => setOut({error: x.message})).finally(() => setBusy(false)); };
+  return html`<${Card} title="Try the gateway" note="One API in front of Gemini, Groq and OpenAI. Ask twice to see the cache.">
+    <form class="demo" onSubmit=${send}><textarea aria-label="Your question" maxLength="500" value=${text} onChange=${e => setText(e.target.value)}></textarea>
+      <div class="tags">${EXAMPLES.map(x => html`<button type="button" class="btn sm" key=${x} onClick=${() => setText(x)}>${x}</button>`)}</div>
+      <div class="actions"><select aria-label="Simulate a failure" value=${fail} onChange=${e => setFail(e.target.value)}><option value="">All providers working</option>
+        <option value="groq">Make Groq fail</option><option value="gemini">Make Gemini fail</option></select>
+        <button class="btn primary" disabled=${busy}>${busy ? 'Waiting...' : 'Send'}</button></div></form>
+    ${out && out.error && html`<${Err} error=${out.error}/>`}
+    ${out && !out.error && html`<div class="message"><${Markdown} text=${out.reply}/></div>
+      <div class="tags"><${Badge}>${out.provider || 'no provider'} / ${out.model || '-'}<//><${Badge} tone=${out.cache === 'hit' ? 'ok' : ''}>cache ${out.cache}<//>
+        ${out.fallback && html`<${Badge} tone="warn">fell back to another provider<//>`}<${Badge}>gateway added ${out.overhead_ms} ms<//><${Badge}>total ${out.total_ms} ms<//></div>`}<//>`;
+}
+const ASKS = ['Where is my order 12345? I want a refund.', 'yes', 'Refund order 67890', 'Tell me a joke'];
+function AgentDemo() {
+  const [session] = useState(() => Math.random().toString(36).slice(2) + Date.now().toString(36));
+  const [text, setText] = useState(ASKS[0]), [busy, setBusy] = useState(false), [log, setLog] = useState([]);
+  const send = e => { e.preventDefault(); const message = text.trim(); if (!message || busy) return; setBusy(true); setText('');
+    setLog(l => [...l, {me: true, text: message}]);
+    post('/api/demo/agent', {session_id: session, message}).then(d => setLog(l => [...l, {text: d.reply, tools: d.tools}]),
+      x => setLog(l => [...l, {text: x.message, failed: true}])).finally(() => setBusy(false)); };
+  return html`<${Card} title="Try the refund agent" note="Sample orders: 12345 (delivered 3 days ago), 67890 (40 days ago), 24680 (on the way). It answers only about orders and refunds.">
+    <div class="chatlog">${log.map((m, i) => html`<div key=${i} class=${'message' + (m.me ? ' me' : '')}>${m.failed ? html`<span class="errtext">${m.text}</span>` : html`<${Markdown} text=${m.text}/>`}
+      ${m.tools && m.tools.length > 0 && html`<div class="tags">${m.tools.map((t, j) => html`<${Badge} key=${j}>${t}<//>`)}</div>`}</div>`)}</div>
+    <form class="demo" onSubmit=${send}><input aria-label="Message to the agent" maxLength="500" placeholder="Type a message" value=${text} onChange=${e => setText(e.target.value)}/>
+      <div class="tags">${ASKS.map(x => html`<button type="button" class="btn sm" key=${x} onClick=${() => setText(x)}>${x}</button>`)}</div>
+      <div class="actions"><button class="btn primary" disabled=${busy}>${busy ? 'Waiting...' : 'Send'}</button></div></form><//>`;
+}
+function TryIt() { return html`<div class="pagehead"><${Status}/></div><div class="bento"><div class="span6"><${GatewayDemo}/></div><div class="span6"><${AgentDemo}/></div></div>`; }
+const PARTS = [['shuffle', 'Routing and fallback', 'Cheapest, fastest or best-quality model per team, with retries and a circuit breaker.'],
+  ['wallet', 'Budgets and limits', 'Per-team budgets and per-key rate limits, reserved before each call.'],
+  ['ban', 'Guardrails', 'Personal data redacted and blocked topics refused before a provider sees the text.'],
+  ['database', 'Semantic cache', 'A reworded public question is answered without paying again.'],
+  ['flask-conical', 'Prompts and evals', 'Versioned prompts, compared across models before promotion.'],
+  ['activity', 'Traces', 'Every request with its cost, latency and each provider attempt.']];
+function Landing({onExplore, onAdmin}) {
+  return html`<main class="landing">
+    <div class="pagehead"><div class="brand"><span class="logo"><${Icon} name="zap"/></span>Tomato AI Platform</div>
+      <div class="actions"><button type="button" class="btn ghost" onClick=${onAdmin}>Admin sign in</button>
+        <button type="button" class="btn primary" onClick=${onExplore}><${Icon} name="layout-dashboard"/>Open the dashboard</button></div></div>
+    <div><h1>One gateway between product teams and AI providers</h1>
+      <p class="muted">Try it below. The dashboard is open to view, with no password.</p></div>
+    <${TryIt}/>
+    <div class="bento">${PARTS.map(([icon, title, text]) => html`<div class="card span4" key=${title}><div class="actions"><span class="chip"><${Icon} name=${icon}/></span><h2>${title}</h2></div><p class="muted">${text}</p></div>`)}</div>
+    <p class="muted small">Source code and design notes: <a href="https://github.com/mayankpuvvala/tomato" target="_blank" rel="noreferrer">github.com/mayankpuvvala/tomato</a></p></main>`;
+}
+
 /* ---- shell ---- */
 /* A popover sits in the top layer, so messages stay visible above an open dialog. */
 function Toast({message}) {
@@ -499,7 +564,7 @@ function Toast({message}) {
   return html`<div ref=${ref} popover="manual" class="toast" role="status"><${Icon} name="info"/>${message}</div>`;
 }
 const SUBTITLE = {Dashboard: 'Traffic, latency and spend across all teams', Teams: 'Product teams using the gateway', Prompts: 'Versioned prompts and what is live',
-  Evals: 'Compare prompt versions across models', Shadow: 'Try a model on live traffic without affecting users', Traces: 'Every request through the gateway', 'My team': 'Your budget, policy and keys'};
+  Evals: 'Compare prompt versions across models', Shadow: 'Try a model on live traffic without affecting users', Traces: 'Every request through the gateway', 'Try it': 'Send requests to the gateway and the refund agent', 'My team': 'Your budget, policy and keys'};
 function Palette({commands, onClose}) {
   const [query, setQuery] = useState(''), [index, setIndex] = useState(0);
   const items = query ? commands.map(c => [commandScore(c.label, query, c.words || []), c]).filter(x => x[0] > 0).sort((a, b) => b[0] - a[0]).map(x => x[1]) : commands;
@@ -519,7 +584,9 @@ function App() {
   const [tab, setTab] = useState(''), [ok, setOk] = useState(!!token), [me, setMe] = useState(null), [loginError, setLoginError] = useState('');
   const [palette, setPalette] = useState(false), [themeName, setTheme] = useState(theme), [toast, setToast] = useState(null);
   notify = message => setToast({message, id: Date.now()});
-  const signOut = () => { token = ''; sessionStorage.clear(); setMe(null); setTab(''); setPalette(false); setOk(false); };
+  const [login, setLogin] = useState(location.hash === '#admin');
+  const explore = () => { token = 'guest'; store(sessionStorage, 't', token); setLoginError(''); setOk(true); };
+  const signOut = () => { setLogin(false); token = ''; sessionStorage.clear(); setMe(null); setTab(''); setPalette(false); setOk(false); };
   const flipTheme = () => { const next = themeName === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = next; store(localStorage, 'theme', next); setTheme(next); };
   useEffect(() => { if (ok) api('/admin/me').then(setMe).catch(e => { setLoginError(e.message); signOut(); }); }, [ok]);
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(null), 5000); return () => clearTimeout(t); } }, [toast]);
@@ -528,14 +595,17 @@ function App() {
     addEventListener('keydown', key); return () => removeEventListener('keydown', key);
   }, [me]);
   const toastBox = toast && html`<${Toast} key=${toast.id} message=${toast.message}/>`;
+  if (!ok && !login) return html`<${Landing} onExplore=${explore} onAdmin=${() => setLogin(true)}/>${toastBox}`;
   if (!ok) return html`<div class="login"><div class="card"><div class="brand"><span class="logo"><${Icon} name="zap"/></span>Tomato AI Platform</div>
     <div><h1>Sign in</h1><p class="muted">Use the platform admin token or your team admin token.</p></div><${Err} error=${loginError}/>
     <form onSubmit=${e => { e.preventDefault(); token = fields(e.target).t.trim(); store(sessionStorage, 't', token); setLoginError(''); setOk(true); }}>
       <label class="field">Admin token<input name="t" type="password" placeholder="admin token" aria-label="Admin token" autoComplete="current-password" required autoFocus/></label>
       <button class="btn primary">Sign in</button></form>
+    <button type="button" class="btn ghost" onClick=${() => setLogin(false)}>Back to the home page</button>
     <p class="muted small">The token stays in this browser tab and is cleared on sign out.</p></div></div>${toastBox}`;
   if (!me) return html`<div class="login"><p class="muted">Loading...</p></div>`;
-  const tabs = me.role === 'super_admin' ? SUPER : {'My team': [() => html`<${MyTeam} id=${me.team_id}/>`, 'key-round'], Traces: SUPER.Traces};
+  const tabs = me.role === 'super_admin' ? {...SUPER} : {'My team': [() => html`<${MyTeam} id=${me.team_id}/>`, 'key-round'], Traces: SUPER.Traces};
+  if (token === 'guest' || me.role === 'super_admin') tabs['Try it'] = [TryIt, 'circle-check'];
   const current = tabs[tab] ? tab : Object.keys(tabs)[0], View = tabs[current][0];
   const commands = [
     ...Object.keys(tabs).map(t => ({label: 'Go to ' + t, group: 'Navigation', icon: tabs[t][1], run: () => setTab(t)})),
@@ -545,9 +615,9 @@ function App() {
   return html`<div class="shell">
     <aside class="sidebar"><div class="brand"><span class="logo"><${Icon} name="zap"/></span><span>Tomato AI Platform</span></div>
       <nav aria-label="Sections">${Object.keys(tabs).map(t => html`<button key=${t} class=${'navitem' + (t === current ? ' on' : '')} aria-current=${t === current ? 'page' : undefined} onClick=${() => setTab(t)}><${Icon} name=${tabs[t][1]}/>${t}</button>`)}</nav>
-      <div class="foot"><p class="role muted">${me.role === 'super_admin' ? 'Platform admin' : 'Team admin'}</p>
+      <div class="foot"><p class="role muted">${token === 'guest' ? 'Read-only view' : me.role === 'super_admin' ? 'Platform admin' : 'Team admin'}</p>
         <button class="navitem" onClick=${flipTheme}><${Icon} name=${themeName === 'dark' ? 'sun' : 'moon'}/>${themeName === 'dark' ? 'Light' : 'Dark'} theme</button>
-        <button class="navitem" onClick=${signOut}><${Icon} name="log-out"/>Sign out</button></div></aside>
+        <button class="navitem" onClick=${signOut}><${Icon} name="log-out"/>${token === 'guest' ? 'Home' : 'Sign out'}</button></div></aside>
     <div class="content"><header class="topbar"><div><h1>${current}</h1><p class="muted sub">${SUBTITLE[current]}</p></div>
       <button class="btn search" onClick=${() => setPalette(true)}><${Icon} name="search"/><span>Search commands</span><kbd>Ctrl K</kbd></button></header>
       <main><${View} key=${current} themeName=${themeName} go=${setTab}/></main></div>

@@ -221,6 +221,16 @@ _TOPIC_TERMS = {
 }
 
 
+# Cyrillic and Greek letters that look like Latin ones. Only applied to words that also hold a Latin letter,
+# so real Russian or Greek text is left alone.
+_LOOKALIKE = str.maketrans("\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0455\u0456\u0458\u04bb\u0501\u051b\u051d\u03bf\u03b1",
+                           "aeopcyxsijhdqwoa")
+
+
+def _unmix(text):
+    return re.sub(r"\w+", lambda m: m.group().translate(_LOOKALIKE) if re.search("[a-z]", m.group()) else m.group(), text)
+
+
 _LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"}
 
 
@@ -229,7 +239,7 @@ def blocked_topic(messages, topics):
     if not topics:
         return None
     text = " ".join(text_of(m.get("content")) for m in messages if m.get("role") == "user")
-    text = " ".join(normalise(text)[0].lower().split())
+    text = _unmix(" ".join(normalise(text)[0].lower().split()))  # "c\u0430sino" with a Cyrillic a
     # "g a m b l i n g" reads as one word
     text += " " + " ".join(m.replace(" ", "") for m in re.findall(r"(?<!\w)(?:\w ){3,}\w(?!\w)", text))
     # Spellings that dodge a plain match: stock-tips, c.r.i.c.k.e.t, cr1cket

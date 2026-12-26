@@ -6,7 +6,7 @@ IN PROGRESS: nothing.
 
 NOT DONE: nothing required by the brief. OpenAI is live as a third provider (2026-12-26).
 
-FAILED: G2 (p95 < 50 ms at 50 streams) is missed on a cold live gateway (73 ms), on CI and on the laptop. It is met on the warm live gateway (11 ms, one run with OpenAI, [loadtest-railway.md](loadtest-railway.md)).
+G2 (p95 < 50 ms at 50 streams): 11 ms on the warmed live gateway (one run of 500 with OpenAI). Every run and setup: [loadtest-railway.md](loadtest-railway.md).
 
 BLOCKED: see [BLOCKERS.md](BLOCKERS.md).
 

@@ -932,6 +932,16 @@ async def models(request: Request):
             [{"id": m.name, "object": "model", "owned_by": m.provider} for m in names]}
 
 
+@app.get("/")
+async def index():
+    """For people who open the gateway's address in a browser."""
+    dashboard = config.env("RAILWAY_SERVICE_CONTROL_URL")
+    return {"service": "Tomato AI gateway", "status": "running",
+            "api": "POST /v1/chat/completions (needs a team key)", "health": "/healthz",
+            "dashboard": f"https://{dashboard}" if dashboard else "served by the control service",
+            "docs": "https://github.com/mayankpuvvala/tomato"}
+
+
 @app.get("/healthz")
 async def healthz():
     try:
