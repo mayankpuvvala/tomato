@@ -77,7 +77,7 @@ A/B and shadow traffic: `PATCH /admin/teams/{id}` with `{"ab": {"model": "...", 
 
 ## Compatibility limitations
 
-Only `POST /v1/chat/completions` and `GET /v1/models` are provided (no embeddings, completions or responses API).
+Only `POST /v1/chat/completions` and `GET /v1/models` (both need a team key) are provided (no embeddings, completions or responses API).
 
 | Input | What happens |
 |---|---|
@@ -190,10 +190,12 @@ The bottleneck in the laptop run was CPU contention in one Python process: throu
 
 - The deployment uses free provider tiers. Groq allows 100 requests a day per key for `openai/gpt-oss-20b`; once used up, ordinary requests fall back to Gemini, calls pinned to that model (evals) fail, and reworded cache questions that need the model check miss.
 - Cache favours precision: some rewordings miss. The rewording rules understand English only.
-- Blocked topics are keyword based (with synonyms for a few built-in topics) and check input only, not model output.
+- Blocked topics are keyword based (with synonyms for a few built-in topics) and check user messages and prompt variables only: not system prompts (which may name a topic in order to forbid it), tool results or model output.
+- Eval scoring is `contains`, `exact` or `json_schema` (plus the expected text, if a case gives one). No model judges quality.
+- The live services use Railway's serverless sleep, so the first request after an idle period can be slow or fail once while a service wakes. Open each `/healthz` first.
 - The demo refund agent has no user authentication (`AGENT_TOKEN` only guards the service). Its sessions, and by default its orders and refunds, are in memory.
 - A budget can be overshot by one request if a provider ignores `max_tokens`.
-- PII detection is pattern based (spoken digits are caught in English and Hindi); names, addresses and UPI ids are not detected.
+- PII detection is pattern based (spoken digits are caught in English, Hindi, and Hindi written in English letters); names, addresses and UPI ids are not detected.
 - Token estimates are used only when a provider sends no usage, or for timed-out attempts (ledger rows are marked `estimated`).
 - One rare race during a Redis rebuild can leave a single request's spend out of the live counter; the ledger is still correct.
 - Gemini list prices checked 2026-12-23; Groq prices in `tomato/config.py` were not re-verified.

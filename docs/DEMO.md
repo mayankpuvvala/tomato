@@ -120,7 +120,7 @@ Expected: `429 budget_exceeded` (the capped team has budget 0), then 200, 200 an
 ## 7. Eval run: two versions, two models
 
 ```bash
-DATASET=$(curl -s $CONTROL/admin/datasets -H "$AUTH" | j "[x['id'] for x in d if x['name']=='demo-support-questions'][0]")
+DATASET=$(curl -s $CONTROL/admin/datasets -H "$AUTH" | j "[x['id'] for x in d if x['name']=='demo-support-questions-v2'][0]")
 RUN=$(curl -s -X POST $CONTROL/admin/evals -H "$AUTH" -H "$JSON" \
   -d "{\"dataset_id\":$DATASET,\"prompt_name\":\"demo_support_reply\",\"versions\":[1,2],\"models\":[\"gemini-3.1-flash-lite\",\"openai/gpt-oss-20b\"]}" | j "d['id']")
 for i in $(seq 1 120); do

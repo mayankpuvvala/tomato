@@ -291,14 +291,22 @@ class Context:
         await self.ledger(model, prompt_tokens, completion_tokens, kind, reservation, True)
 
 
-async def bill_embedding(ctx, tokens):
+async def hold_embedding(ctx, query):
+    """Holds the budget for one embedding before it is bought. Returns the reservation id, or None when the team
+    cannot afford it (the request then skips the cache)."""
+    reservation = f"{ctx.id}:embed"
+    estimate = int((len(query.encode()) // 2 + 8) * config.EMBEDDING_USD_PER_M * config.USD_INR) + 1
+    return None if await ctx.s.limits.reserve(ctx.team, reservation, estimate, 0) else reservation
+
+
+async def bill_embedding(ctx, tokens, reservation):
     """Embedding spend counts against the INR budget; its tokens are kept out of chat token totals."""
     cost = int(tokens * config.EMBEDDING_USD_PER_M * config.USD_INR)
     await ctx.s.pool.execute(
         "INSERT INTO usage_ledger (request_id, team_id, key_id, provider, model, kind, prompt_tokens, "
         "completion_tokens, cost_micro_inr) VALUES ($1,$2,$3,$4,$5,'embedding',$6,0,$7)",
         ctx.id, ctx.team["id"], ctx.key["id"], config.EMBEDDING_PROVIDER, config.EMBEDDING_MODEL, tokens, cost)
-    await ctx.s.limits.settle(ctx.team, "none", cost, 0)
+    await ctx.s.limits.settle(ctx.team, reservation, cost, 0)
     ctx.cost += cost
 
 
@@ -682,13 +690,16 @@ async def handle(ctx, request):
     query = scope_key = embedding = None
     if ctx.team["cache_enabled"] and request.headers.get("x-tomato-cache", "").lower() != "off":
         query = cache.eligible(body, messages, redactions)
-    if query and config.EMBEDDING_PROVIDER not in chaos:
+    held = query and config.EMBEDDING_PROVIDER not in chaos and await hold_embedding(ctx, query)
+    if held:
         try:
             embedding, embed_tokens = await ctx.timed(upstream.embed(s.client, query, timeout=3.0, providers=s.providers))
         except Exception as exc:
             log.warning("embedding failed, cache bypassed: %s", type(exc).__name__)
-        if embedding:
-            await bill_embedding(ctx, embed_tokens)
+        if not embedding:
+            await s.limits.settle(ctx.team, held, 0, 0)
+        else:
+            await bill_embedding(ctx, embed_tokens, held)
             scope_key = cache.scope(ctx.team["id"], [ctx.prompt_name, ctx.prompt_version], policy, ctx.route, body, messages, ctx.team["allowed_models"])
             s.metrics["cache_lookups"] += 1
             hit, candidate = await cache.lookup(s.pool, ctx.team["id"], scope_key, query, embedding,
@@ -914,7 +925,8 @@ async def stream_response(ctx, candidates, body, chaos, max_tokens, include_usag
 
 
 @app.get("/v1/models")
-async def models():
+async def models(request: Request):
+    await authenticate(app.state, request)
     names = [m for m in config.MODELS.values() if m.provider in app.state.providers]
     return {"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "tomato"}] +
             [{"id": m.name, "object": "model", "owned_by": m.provider} for m in names]}

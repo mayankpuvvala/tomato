@@ -198,7 +198,7 @@ function Dashboard({themeName}) {
       ${series ? html`<${Chart} bars themeName=${themeName} data=${series.volume} series=${[{label: 'Requests', color: '--chart-2'}]}/>` : html`<${Empty} icon="chart-column" title="No requests yet"/>`}<//>
     <${Card} title="Provider failures" note=${'Failed attempts, last ' + label} span=${4}>
       ${failures.length ? html`<div class="barscroll"><${BarList} data=${largest(failures.map(([name, value]) => ({name, value})), 8, 'providers')} format=${v => v}/></div>` : html`<${Empty} icon="circle-check" title="No provider failures"/>`}<//>
-    ${s.ab.length > 0 && html`<${Card} title="A/B routing" note="Traffic split per variant" span=${12}><${Table} rows=${s.ab} cols=${[['Variant', r => html`<${Badge}>${r.variant}<//>`], ['Model', r => r.model], ['Requests', r => r.requests, 'num'],
+    ${s.ab.length > 0 && html`<${Card} title="A/B routing" note="Traffic split per variant" span=${12}><${Table} rows=${s.ab} cols=${[['Team', r => r.team], ['Variant', r => html`<${Badge}>${r.variant}<//>`], ['Model', r => r.model], ['Requests', r => r.requests, 'num'],
       ['Latency ms', r => n(r.avg_latency_ms, 0), 'num'], ['Avg INR', r => n(r.avg_cost_inr, 5), 'num'], ['Errors', r => n(r.error_rate * 100, 1) + '%', 'num']]}/><//>`}
   </div>`;
 }
@@ -334,7 +334,7 @@ function Evals() {
   const addSet = e => { e.preventDefault(); const f = fields(e.target); run(async () => api('/admin/datasets', 'POST', {name: f.name, cases: JSON.parse(f.cases)}), d => { setDialog(null); notify('Dataset ' + d.id + ' saved'); loadSets(); }); };
   const start = e => { e.preventDefault(); const f = fields(e.target); run(() => api('/admin/evals', 'POST', {dataset_id: +f.dataset, prompt_name: f.prompt, versions: f.versions.split(',').map(Number), models: f.models.split(',').map(x => x.trim())}), r => { setDialog(null); notify('Run ' + r.id + ' queued'); load(); }); };
   return html`<${Err} error=${error}/>
-  <${Card} title="Datasets" note="A case matches by contains, exact or json_schema (with a schema)"
+  <${Card} title="Datasets" note="A case matches by contains, exact or json_schema (with a schema, and the expected text if given)"
     action=${html`<div class="actions"><button type="button" class="btn" onClick=${() => setDialog('set')}><${Icon} name="plus"/>New dataset</button>
       <button type="button" class="btn primary" onClick=${() => setDialog('run')}><${Icon} name="zap"/>New run</button></div>`}>
     ${!sets ? html`<${Skeleton} lines=${1}/>` : sets.length ? html`<div class="tags">${sets.map(d => html`<${Badge} key=${d.id}><span class="muted">#${d.id}</span>${d.name}<span class="muted">${d.cases} cases</span><//>`)}</div>` : html`<${Empty} icon="list" title="No datasets yet"/>`}<//>

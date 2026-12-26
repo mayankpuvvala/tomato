@@ -9,6 +9,7 @@ from pathlib import Path
 import asyncpg
 
 from helpers import GEMINI, GROQ, NO_CACHE, admin, chat, make_team, ok, uid, wait_for
+from tomato import db
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
@@ -51,8 +52,7 @@ def test_dataset_with_unusable_schema_is_refused(stack):
 
 
 def test_existing_database_gains_the_new_column(stack):
-    """schema.sql runs on every start: a database from before the column existed must be upgraded in place."""
-    schema = (ROOT / "tomato" / "sql" / "schema.sql").read_text(encoding="utf-8")
+    """A database from before the column existed (and before migrations were recorded) is upgraded in place."""
 
     async def scenario():
         conn = await asyncpg.connect(stack.env["DATABASE_URL"])
@@ -61,8 +61,9 @@ def test_existing_database_gains_the_new_column(stack):
         try:
             await conn.execute("ALTER TABLE eval_results DROP COLUMN schema_valid")
             assert not await conn.fetchval(query)
-            await conn.execute(schema)
-            await conn.execute(schema)  # and again, as on the next restart
+            await conn.execute("DELETE FROM schema_migrations")
+            await db.apply_migrations(conn)
+            assert await db.apply_migrations(conn) == []  # and nothing on the next restart
             assert await conn.fetchval(query)
         finally:
             await conn.close()
@@ -119,5 +120,5 @@ def test_seed_demo_is_idempotent_and_prints_keys_only_on_request(stack):
     assert sorted(t["name"] for t in teams) == ["demo-capped", "demo-growth", "demo-support"]
     prompt = ok(admin(stack, "GET", "/admin/prompts/demo_support_reply"))
     assert len(prompt["versions"]) == 2 and prompt["production_version"] == 1
-    datasets = [d for d in ok(admin(stack, "GET", "/admin/datasets")) if d["name"] == "demo-support-questions"]
+    datasets = [d for d in ok(admin(stack, "GET", "/admin/datasets")) if d["name"] == "demo-support-questions-v2"]
     assert len(datasets) == 1

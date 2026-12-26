@@ -7,7 +7,7 @@ import asyncpg
 
 from . import config
 
-_SCHEMA = Path(__file__).parent / "sql" / "schema.sql"
+MIGRATIONS = Path(__file__).parent / "sql" / "migrations"
 
 
 async def _init(conn):
@@ -20,12 +20,28 @@ async def connect(size=20, migrate=True, reset=None, min_size=1):
     return await asyncpg.create_pool(config.DATABASE_URL, min_size=min_size, max_size=size, init=_init, reset=reset)
 
 
+async def apply_migrations(conn, folder=MIGRATIONS):
+    """Runs each .sql file once, in name order, each in its own transaction. Never edit an applied file: add one."""
+    await conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations "
+                       "(name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+    done = {r["name"] for r in await conn.fetch("SELECT name FROM schema_migrations")}
+    applied = []
+    for path in sorted(folder.glob("*.sql")):
+        if path.name in done:
+            continue
+        async with conn.transaction():
+            await conn.execute(path.read_text(encoding="utf-8"))
+            await conn.execute("INSERT INTO schema_migrations (name) VALUES ($1)", path.name)
+        applied.append(path.name)
+    return applied
+
+
 async def run_migrations():
-    """Idempotent; an advisory lock stops services that start together from racing."""
+    """An advisory lock stops services that start together from racing."""
     conn = await asyncpg.connect(config.DATABASE_URL)
     try:
         await conn.execute("SELECT pg_advisory_lock(727274)")
-        await conn.execute(_SCHEMA.read_text(encoding="utf-8"))
+        await apply_migrations(conn)
         if config.INTERNAL_API_KEY:
             await _ensure_internal(conn)
     finally:

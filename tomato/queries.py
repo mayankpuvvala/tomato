@@ -30,18 +30,21 @@ async def stats(pool, hours=24, team_id=None):
         "AND ($2::int IS NULL OR l.team_id=$2) GROUP BY t.id ORDER BY 3 DESC", hours, team_id)
     failures = await pool.fetch(
         f"SELECT a->>'provider' p, COUNT(*) n FROM traces, jsonb_array_elements(data->'attempts') a "
-        f"WHERE {where} AND (a->>'status')::int NOT IN (0,200) GROUP BY 1", hours, team_id)
+        # not the provider's fault: the caller's bad request, or a failure simulated with the chaos header
+        f"WHERE {where} AND (a->>'status')::int NOT IN (0,200,400,413,422) "
+        f"AND COALESCE(a->>'error','') NOT LIKE 'chaos%' GROUP BY 1", hours, team_id)
     ab = await pool.fetch(
-        f"SELECT data->>'variant' variant, data->>'model' model, COUNT(*) n, AVG(latency_ms) latency, "
-        f"AVG(cost_inr) cost, AVG((status>=500)::int) error_rate FROM traces "
-        f"WHERE {where} AND data->>'variant' IS NOT NULL GROUP BY 1,2 ORDER BY 1,2", hours, team_id)
+        f"SELECT t.id team_id, t.name team, r.data->>'variant' variant, r.data->>'model' model, COUNT(*) n, "
+        f"AVG(r.latency_ms) latency, AVG(r.cost_inr) cost, AVG((r.status>=500)::int) error_rate "
+        f"FROM (SELECT * FROM traces WHERE {where} AND data->>'variant' IS NOT NULL) r "
+        f"JOIN teams t ON t.id=r.team_id GROUP BY t.id, 3, 4 ORDER BY t.id, 3, 4", hours, team_id)
     return {"requests": head["n"], "errors": head["errors"],
             "error_rate": head["errors"] / head["n"] if head["n"] else 0,
             "p50_ms": head["p50"], "p95_ms": head["p95"], "cache_hit_rate": float(head["hit_rate"] or 0),
             "fallbacks": head["fallbacks"],
             "spend_by_team": [{"team_id": r["team_id"], "team": r["team"], "cost_inr": float(r["cost_inr"])} for r in spend],
             "provider_failures": {r["p"]: r["n"] for r in failures},
-            "ab": [{"variant": r["variant"], "model": r["model"], "requests": r["n"], "avg_latency_ms": r["latency"],
+            "ab": [{"team_id": r["team_id"], "team": r["team"], "variant": r["variant"], "model": r["model"], "requests": r["n"], "avg_latency_ms": r["latency"],
                     "avg_cost_inr": float(r["cost"] or 0), "error_rate": float(r["error_rate"] or 0)} for r in ab]}
 
 
