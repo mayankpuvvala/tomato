@@ -49,3 +49,23 @@ Zero errors in the 16-worker batches. The two misses were consecutive runs (359 
 code and settings, which points to the shared host. Throughput differed between batches with the speed of the
 mock and load generator (about 30 to 145 requests/s); the second 16-worker batch was the busiest (about 130) and
 all of it passed. Memory for the 16-worker gateway peaked at 1.33 GB.
+
+## Third round: current code (2026-12-26, commit ba9db54)
+
+**Temporary copy.** Separate Railway project (deleted afterwards) with its own Postgres (pgvector) and Redis, mock provider
+(100 ms, 4 workers), gateway with 16 workers and `DB_POOL=4`, 50 streams, 500 requests per run, one load container doing
+20 runs back to back. A first attempt was discarded: the copied `EVAL_MAX_RPM=600` rate-limited the load generator.
+
+| Batch | Overhead p95 ms, one per run | Under 50 ms | Errors |
+|---|---|---|---|
+| 1 | 21, 36, 68, 23, 30, 72, 43, 62, 37, 33, 24, 47, 41, 35, 75, 22, 18, 17, 14, 12 | 16/20 | 0 |
+| 2 | 15, 13, 13, 18, 12, 13, 48, 36, 33, 26, 29, 31, 22, 28, 33, 36, 37, 26, 28, 47 | 20/20 | 0 |
+
+**Live gateway.** Real OpenAI calls (`gpt-4o-mini`, `max_tokens` 8, cache off, no fallback), 50 streams, 500 requests per
+run, sent from a laptop. Overhead is the gateway's own `x-tomato-overhead-ms`.
+
+| Run | Requests OK | Overhead p50 ms | p95 ms | Requests/s |
+|---|---|---|---|---|
+| 1 | 500/500 | 7.1 | 254.7 | 42.8 |
+| 2 | 500/500 | 7.4 | 142.1 | 41.0 |
+| 3 | 500/500 | 8.9 | 73.7 | 43.2 |

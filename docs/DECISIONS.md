@@ -2,7 +2,7 @@
 
 | Topic | Choice | Why / trade-off |
 |-------|--------|-----------------|
-| Providers | Gemini + Groq through their OpenAI-compatible APIs | one wire format, so tools and streaming pass through; differences are confined to `shape_body` |
+| Providers | Gemini + Groq, plus OpenAI when `OPENAI_API_KEY` is set (on for the live gateway), all through OpenAI-compatible APIs | one wire format, so tools and streaming pass through; differences are confined to `shape_body` |
 | Keys | several per provider; 401/402/403/404/429 try the next key | found in practice: one key ran out of credit while another worked |
 | Fallback point | only before the first chunk; a mid-stream failure sends an error event and no `[DONE]` | splicing two models' answers would be silently wrong |
 | Timeouts | a timed-out provider is not retried; the next provider is tried | retrying a hung provider used up the request deadline and nothing else was tried |

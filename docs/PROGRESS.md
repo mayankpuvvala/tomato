@@ -4,9 +4,9 @@ DONE: M1-M8; G1 admin UI (teams, keys and revoke, budgets including token budget
 
 IN PROGRESS: nothing.
 
-NOT DONE: nothing required by the brief. Not provided: OpenAI as a live provider (supported; needs a key).
+NOT DONE: nothing required by the brief. OpenAI is live as a third provider (2026-12-26).
 
-FAILED: G2 (p95 < 50 ms at 50 streams) is missed on CI and laptop runs. It was met in 38 of 40 runs on temporary Railway copies with a mock provider and was not measured on the live gateway ([loadtest-railway.md](loadtest-railway.md)).
+FAILED: G2 (p95 < 50 ms at 50 streams) is missed on the live gateway (p95 255, 142, 74 ms over three runs with OpenAI), on CI and on the laptop. It was met in 36 of 40 runs on a temporary Railway copy with a mock provider ([loadtest-railway.md](loadtest-railway.md)).
 
 BLOCKED: see [BLOCKERS.md](BLOCKERS.md).
 
