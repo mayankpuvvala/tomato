@@ -120,5 +120,5 @@ def test_seed_demo_is_idempotent_and_prints_keys_only_on_request(stack):
     assert sorted(t["name"] for t in teams) == ["demo-capped", "demo-growth", "demo-support"]
     prompt = ok(admin(stack, "GET", "/admin/prompts/demo_support_reply"))
     assert len(prompt["versions"]) == 2 and prompt["production_version"] == 1
-    datasets = [d for d in ok(admin(stack, "GET", "/admin/datasets")) if d["name"] == "demo-support-questions-v2"]
+    datasets = [d for d in ok(admin(stack, "GET", "/admin/datasets")) if d["name"] == "demo-support-questions-v4"]
     assert len(datasets) == 1
