@@ -69,3 +69,29 @@ run, sent from a laptop. Overhead is the gateway's own `x-tomato-overhead-ms`.
 | 1 | 500/500 | 7.1 | 254.7 | 42.8 |
 | 2 | 500/500 | 7.4 | 142.1 | 41.0 |
 | 3 | 500/500 | 8.9 | 73.7 | 43.2 |
+
+## Fourth round: why the live gateway missed (2026-12-26, commit 91afc4a)
+
+The live gateway had a limit of 1 vCPU and 1 GB for 16 workers (idle memory was already about 920 MB). The limit had
+been 8 vCPU until 2026-12-25. The temporary copies used for earlier rounds had no limit, which is why they passed.
+
+**Temporary copy**, mock provider, 8 runs of 500 per setting, after the usual warm-up round:
+
+| vCPU / memory limit | Workers | Overhead p95 ms, one per run | Under 50 ms |
+|---|---|---|---|
+| 1 / 1 GB | 16 | 276, 283, 343, 344, 316, 220, 290, 257 | 0/8 |
+| 1 / 1 GB | 2 | 175, 145, 146, 157, 214, 165, 156, 139 | 0/8 |
+| 8 / 8 GB | 16 | 24, 145, 21, 56, 17, 18, 43, 19 | 6/8 |
+
+(One request failed in the first 8 / 8 GB run.)
+
+**Temporary copy, load sent from a laptop**, 8 / 8 GB, 16 workers, 500 requests per run:
+
+| Warm-up | p50 ms | p95 ms | Requests over 50 ms (of which among the first 50) |
+|---|---|---|---|
+| no | 10, 13, 10 | 933, 52, 56 | 54 (50), 28 (19), 30 (27) |
+| yes | 8, 8, 9 | 26, 21, 41 | 7 (1), 1 (1), 16 (0) |
+
+**Live gateway**, real OpenAI: p95 73 ms without warm-up after raising the limit; p95 11.2 ms (p50 4.5, 500 of 500 OK,
+40 requests/s) with a warm-up round, after also setting `DB_POOL_MIN=4`. One run each, so the effect of `DB_POOL_MIN`
+on its own was not measured.

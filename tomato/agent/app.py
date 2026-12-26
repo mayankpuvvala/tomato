@@ -10,12 +10,13 @@ from pydantic import BaseModel, Field
 
 from .. import errors, logs
 from ..bodylimit import BodyLimit
-from . import orders
+from . import orders, scope
 
 SYSTEM = """You are Tomato's refund assistant. Use the tools; never guess order data.
 For a refund request: get_order, then check_refund_eligibility, then calculate_refund_amount.
 Tell the customer the amount and ask them to confirm. Only after they reply yes, call create_refund_request.
-If the order is missing or not eligible, say why, briefly."""
+If the order is missing or not eligible, say why, briefly.
+Answer only about Tomato orders and refunds. Decline anything else in one sentence."""
 
 app = FastAPI(title="Tomato refund agent", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(BodyLimit, limit=20_000)
@@ -78,6 +79,9 @@ async def chat(body: ChatIn):
         raise HTTPException(429, "conversation too long; start a new session")
     while len(sessions) > MAX_SESSIONS:
         sessions.pop(next(iter(sessions)))
+    if not scope.in_scope(body.message, bool(session["history"])):
+        session["pending"] = None  # a later "yes" no longer answers the offer
+        return {"reply": scope.REFUSAL, "tool_calls": [], "correlation_id": session.get("correlation") or "off-topic"}
     checkpoint, before = len(session["history"]), (session["turn"], session["pending"])
     try:
         return await run_turn(session, body.message, client())

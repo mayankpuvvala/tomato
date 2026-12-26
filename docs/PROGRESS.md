@@ -6,13 +6,13 @@ IN PROGRESS: nothing.
 
 NOT DONE: nothing required by the brief. OpenAI is live as a third provider (2026-12-26).
 
-FAILED: G2 (p95 < 50 ms at 50 streams) is missed on the live gateway (p95 255, 142, 74 ms over three runs with OpenAI), on CI and on the laptop. It was met in 36 of 40 runs on a temporary Railway copy with a mock provider ([loadtest-railway.md](loadtest-railway.md)).
+FAILED: G2 (p95 < 50 ms at 50 streams) is missed on a cold live gateway (73 ms), on CI and on the laptop. It is met on the warm live gateway (11 ms, one run with OpenAI, [loadtest-railway.md](loadtest-railway.md)).
 
 BLOCKED: see [BLOCKERS.md](BLOCKERS.md).
 
 TESTS: CI runs the full suite and the Docker Compose stack on every push.
 
-NEXT: load test on the live gateway with a paid provider tier; metrics aggregated across gateway workers; alerts on queue lag and breaker state.
+NEXT: repeat the warm live load test a few times; metrics aggregated across gateway workers; alerts on queue lag and breaker state.
 
 ## Audit fixes, 2026-12-25
 - Chaos requests could fail while another model of the other provider was healthy (a per-model quota opened the provider breaker).

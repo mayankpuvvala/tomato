@@ -13,7 +13,7 @@ System design diagrams: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Design cho
 - Tokens are shared privately, never in this repository.
 Repository: https://github.com/mayankpuvvala/tomato
 
-Settings: `ENABLE_EVAL_HOOKS=true`, `EVAL_MAX_BUDGET_INR=200`, `EVAL_MAX_RPM=600`, `EVAL_TOTAL_BUDGET_INR=2000`, gateway `WEB_CONCURRENCY=16`, `DB_POOL=4`, `REQUEST_LOG=false`; the refund agent has `AGENT_TOKEN` set.
+Settings: `ENABLE_EVAL_HOOKS=true`, `EVAL_MAX_BUDGET_INR=20`, `EVAL_MAX_RPM=600`, `EVAL_TOTAL_BUDGET_INR=200`, gateway `WEB_CONCURRENCY=16`, `DB_POOL=4`, `DB_POOL_MIN=4`, a limit of 8 vCPU and 8 GB, `REQUEST_LOG=false`; the refund agent has `AGENT_TOKEN` set.
 
 Checked on 2026-12-23 against these URLs with real Gemini and Groq: chat, streaming, tool calls, JSON schema, chaos fallback for both providers (plain and streaming), semantic cache (paraphrase hits, different question and other team miss), blocked topic, per-key RPM 429, budget 429, PII redaction in the reply and the trace, bad key 401, dashboard stats, refund agent creating a refund, an eval of two prompt versions on two models with promotion, `spend_by_team` over MCP, and the admin UI loading (page load only).
 
@@ -161,7 +161,7 @@ process, so with several workers one scrape sees one of them.
 Two tools, both 50 concurrent streams and 500 requests against the mock provider with 100 ms delay:
 `python scripts/loadtest.py` and [`scripts/k6.js`](scripts/k6.js) (`k6 run -e GATEWAY_URL=... -e MOCK_URL=... scripts/k6.js`; needs eval hooks on).
 
-**The target (p95 overhead < 50 ms at 50 streams) is met on most Railway runs but not on the live gateway:** 36 of 40 runs on a temporary copy with a mock provider (2026-12-26), 0 of 3 on the live gateway with OpenAI. CI (one worker) and laptop (one process) runs also miss it.
+**The target (p95 overhead < 50 ms at 50 streams) is met on the live gateway once it is warm:** p95 11 ms in a run of 500 with real OpenAI calls (2026-12-26). The first burst on a cold gateway, CI (one worker) and laptop (one process) runs miss it.
 
 CI run 51326690652, GitHub runner (Linux, 2 logical CPUs, real Postgres and Redis in Compose, one gateway worker, load generator and mock on the same machine):
 
@@ -174,7 +174,15 @@ In the `loadtest.py` run, added time to first byte against calling the mock dire
 
 On Railway on 2026-12-26 (a temporary project with its own Postgres and Redis, 8 logical CPUs, 16 gateway workers, mock provider with 100 ms delay, 50 streams, 500 requests per run), **overhead p95 was under 50 ms in 36 of 40 runs** with 0 errors (two batches: 16 of 20 and 20 of 20, median p95 34 and 28 ms; worst run 75 ms).
 
-On the **live gateway** with real OpenAI calls (`gpt-4o-mini`, 50 streams, 3 runs of 500, load sent from a laptop) all 1,500 requests succeeded, overhead p50 was 7 to 9 ms and p95 was **255, 142 and 74 ms**, so the target was not met. The cause was not investigated. Every run: [docs/loadtest-railway.md](docs/loadtest-railway.md).
+On the **live gateway** with real OpenAI calls (`gpt-4o-mini`, 50 streams, 500 requests per run, load sent from a laptop, 2026-12-26):
+
+| Gateway | Warm-up round | Requests OK | Overhead p50 ms | p95 ms |
+|---|---|---|---|---|
+| limited to 1 vCPU and 1 GB | no | 1,500 of 1,500 (3 runs) | 7 to 9 | 255, 142, 74 |
+| limit raised to 8 vCPU and 8 GB | no | 500 of 500 | 7.6 | 73 |
+| the same, all database connections opened at start | yes (50 requests, not measured) | 500 of 500 | 4.5 | **11** |
+
+The 1 vCPU limit was the main cause of the misses: a temporary copy with the same limit missed all 8 runs (p95 220 to 343 ms) and passed 6 of 8 without it. What remains is the first burst, when each of the 16 workers looks up the key and opens its connections. Every run: [docs/loadtest-railway.md](docs/loadtest-railway.md).
 
 Earlier run on 2026-12-23 on a Windows laptop (8 logical CPUs, one gateway process, in-memory stand-in for Redis, everything on one machine), taken before later changes to the streaming path:
 
@@ -195,6 +203,7 @@ The bottleneck in the laptop run was CPU contention in one Python process: throu
 - Blocked topics are keyword based (with synonyms for a few built-in topics) and check user messages and prompt variables only: not system prompts (which may name a topic in order to forbid it), tool results or model output.
 - Eval scoring is `contains`, `exact` or `json_schema` (plus the expected text, if a case gives one). No model judges quality.
 - The live services use Railway's serverless sleep, so the first request after an idle period can be slow or fail once while a service wakes. Open each `/healthz` first.
+- The refund agent answers only about orders and refunds: a keyword check refuses other messages before any model call. The gateway itself does not judge whether a prompt is on topic; teams restrict it with blocked topics and budgets.
 - The demo refund agent has no user authentication (`AGENT_TOKEN` only guards the service). Its sessions, and by default its orders and refunds, are in memory.
 - A budget can be overshot by one request if a provider ignores `max_tokens`.
 - PII detection is pattern based (spoken digits are caught in English, Hindi, and Hindi written in English letters); names, addresses and UPI ids are not detected.
