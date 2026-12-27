@@ -4,7 +4,7 @@ One OpenAI-compatible gateway between Tomato's product teams and AI providers (G
 
 **Live: https://tomato-ai.up.railway.app**
 
-**Video:** I made a 3-minute video that explains the tool (YouTube link coming).
+**Video:** [YouTube Link](https://youtu.be/D2dKXloKeJA)
 
 Try the gateway and the refund agent on the front page, then open the dashboard (read-only, no password).
 
