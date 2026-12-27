@@ -3,12 +3,13 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 
 import httpx
 import redis.asyncio as redis_async
 
-from .. import cache, config, db, guardrails, heartbeat, logs, tracing
+from .. import config, db, guardrails, heartbeat, logs, tracing
 from .trace import ensure_group
 
 log = logging.getLogger("tomato.evals")
@@ -114,18 +115,39 @@ async def next_run(pool, client):
     return True
 
 
+JUDGE_MODEL = os.environ.get("SHADOW_JUDGE_MODEL", "gemini-3.1-flash-lite")
+JUDGE = ("Two replies to the same request follow. Rate from 0 to 10 how far they tell the user the same thing. "
+         "Wording, length and politeness do not matter; facts, decisions and advice do. Reply with the number only.")
+
+
+def rating(text):
+    """The judge's 0..10 as 0..1, or None if it did not answer with such a number."""
+    found = re.fullmatch(r"\s*(10|\d)(?:\s*/\s*10)?\s*\.?\s*", text or "")
+    return int(found.group(1)) / 10 if found else None
+
+
+async def same_meaning(client, first, second):
+    try:
+        verdict, _, _ = await ask(client, {"model": JUDGE_MODEL, "temperature": 0, "messages": [
+            {"role": "system", "content": JUDGE},
+            {"role": "user", "content": f"Reply A:\n{first}\n\nReply B:\n{second}"}]}, attempts=2)
+    except Exception as exc:  # the replies are still worth keeping without a score
+        log.warning("shadow judge failed: %s", type(exc).__name__)
+        return None
+    return rating(verdict)
+
+
 async def shadow_job(pool, client, job):
     output = latency = cost = error = similarity = None
     try:
         output, latency, cost = await ask(client, {"model": job["shadow_model"], "messages": job["messages"]}, attempts=2)
-        a, b = cache.content_words(job["primary_output"]), cache.content_words(output)
-        similarity = len(a & b) / len(a | b) if a | b else 1.0
+        similarity = await same_meaning(client, job["primary_output"], guardrails.redact(output)[0])
     except Exception as exc:
         error = str(exc)[:300]
     await pool.execute(
         "INSERT INTO shadow_results (team_id, request_id, primary_model, shadow_model, primary_output, shadow_output, "
-        "primary_latency_ms, shadow_latency_ms, primary_cost_inr, shadow_cost_inr, similarity, error) "
-        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+        "primary_latency_ms, shadow_latency_ms, primary_cost_inr, shadow_cost_inr, similarity, error, scored_by) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'meaning')",
         job["team_id"], job["request_id"], job["primary_model"], job["shadow_model"], job["primary_output"],
         guardrails.redact(output)[0] if output else output, job["primary_latency_ms"], latency,
         job["primary_cost_inr"], cost, similarity, error)

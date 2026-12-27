@@ -154,7 +154,7 @@ function Brief({s, go}) {
     ['M7', 'Traces and dashboard', s.requests.toLocaleString() + ' traced', 'p50 and p95, errors and spend by team', 'Traces'],
     ['M8', 'Refund agent with tools', '5 steps', 'orders database, through the gateway, traced', 'Try it'],
     ['Eng', 'Deployed, load tested, documented, tested', '500 tests', 'passing in CI; running on Railway', null],
-    ['G1', 'Admin UI', 'this site', 'teams, keys, budgets and policies', 'Teams'],
+    ['G1', 'Admin UI', 'try it', 'teams, keys, budgets and policies; no password for the sandbox', 'Control panel'],
     ['G2', '50 streams, under 50 ms added at p95', '11 and 32 ms', 'load test on the warmed-up live gateway', null],
     ['G3', 'Shadow traffic and report', 'side by side', 'answers, latency and cost of a second model', 'Shadow'],
     ['Bonus', 'MCP server', '/mcp', 'the platform as tools for an AI assistant', null],
@@ -394,7 +394,7 @@ function Shadow({go}) {
   const [report, , error] = useLoad('/admin/shadow/report', 5000);
   if (!report) return error ? html`<${Err} error=${error}/>` : html`<div class="card"><${Skeleton}/></div>`;
   return html`<${Err} error=${error}/>
-  <p class="muted">A share of live requests is also sent to a shadow model after the reply, so users see no extra delay. Similarity is word overlap, 0 to 1.</p>
+  <p class="muted">A share of live requests is also sent to a shadow model after the reply, so users see no extra delay. Meaning match is a small model’s rating of whether both replies tell the user the same thing.</p>
   ${!report.summary.length && !report.samples.length ? html`<div class="card"><${Empty} icon="shuffle" title="No shadow samples yet.">
       <ol class="steps"><li>Open Teams and choose <b>Edit policy</b> on the team to watch.</li>
         <li>Add this to the policy, with the model to compare and the percentage of traffic:
@@ -403,11 +403,11 @@ function Shadow({go}) {
       <button type="button" class="btn primary" onClick=${() => go('Teams')}><${Icon} name="users"/>Go to Teams</button><//></div>` : html`
   <${Card} title="Primary vs shadow"><${Table} rows=${report.summary} empty="No shadow samples yet." cols=${[
     ['Primary', r => r.primary_model], ['Shadow', r => r.shadow_model], ['Samples', r => r.samples, 'num'], ['Errors', r => r.errors, 'num'],
-    ['Similarity', r => r.avg_similarity == null ? '-' : html`<${Score} value=${r.avg_similarity}/>`], ['Primary ms', r => n(r.primary_latency_ms, 0), 'num'], ['Shadow ms', r => n(r.shadow_latency_ms, 0), 'num'],
+    ['Meaning match', r => r.avg_similarity == null ? '-' : html`<${Score} value=${r.avg_similarity}/>`], ['Primary ms', r => n(r.primary_latency_ms, 0), 'num'], ['Shadow ms', r => n(r.shadow_latency_ms, 0), 'num'],
     ['Primary INR', r => n(r.primary_cost_inr, 5), 'num'], ['Shadow INR', r => n(r.shadow_cost_inr, 5), 'num']]}/><//>
   <${Card} title="Latest samples" note="Latest 20, PII redacted"><${Table} rows=${report.samples} empty="No shadow samples yet." cols=${[
     ['Request', r => html`<span class="mono">${r.request_id.slice(4, 12)}</span>`], ['Primary reply', r => excerpt(r.primary_output), 'tmpl'],
-    ['Shadow reply', r => r.error ? html`<${Badge} tone="bad">${excerpt(r.error)}<//>` : excerpt(r.shadow_output), 'tmpl'], ['Similarity', r => n(r.similarity), 'num']]}/><//>`}`;
+    ['Shadow reply', r => r.error ? html`<${Badge} tone="bad">${excerpt(r.error)}<//>` : excerpt(r.shadow_output), 'tmpl'], ['Meaning match', r => r.similarity == null ? '-' : n(r.similarity * 100, 0) + '%', 'num']]}/><//>`}`;
 }
 
 /* Small Markdown subset (headings, lists, tables, code, bold) built from React elements, so model text is never HTML. */
@@ -530,7 +530,7 @@ function Status() {
     html`<${Badge} key=${k} tone=${!s ? 'warn' : s[k] ? 'ok' : 'bad'}>${l}: ${!s ? 'starting...' : s[k] ? 'ready' : 'not answering'}<//>`)}</div>`;
 }
 const EXAMPLES = ['How long does a delivery usually take?', 'My phone is 9876543210, what do you do with it?', 'Give me gambling tips'];
-const SAVED = [['', 'No saved prompt'], ['order_status_reply', 'Saved prompt: order status'], ['complaint_triage', 'Saved prompt: complaint triage'], ['refund_decision', 'Saved prompt: refund policy']];
+const SAVED = [['', 'No saved prompt'], ['sandbox_reply', 'Saved prompt: your sandbox prompt'], ['order_status_reply', 'Saved prompt: order status'], ['complaint_triage', 'Saved prompt: complaint triage'], ['refund_decision', 'Saved prompt: refund policy']];
 function GatewayDemo() {
   const [text, setText] = useState(EXAMPLES[0]), [fail, setFail] = useState(''), [prompt, setPrompt] = useState(''), [busy, setBusy] = useState(false), [out, setOut] = useState(null);
   const ask = message => { if (!message.trim() || busy) return; setText(message); setBusy(true); setOut(null);
@@ -590,7 +590,7 @@ function Toast({message}) {
   return html`<div ref=${ref} popover="manual" class="toast" role="status"><${Icon} name="info"/>${message}</div>`;
 }
 const SUBTITLE = {Dashboard: 'Traffic, latency and spend across all teams', Teams: 'Product teams using the gateway', Prompts: 'Versioned prompts and what is live',
-  Evals: 'Compare prompt versions across models', Shadow: 'Try a model on live traffic without affecting users', Traces: 'Every request through the gateway', 'Try it': 'Send requests to the gateway and the refund agent', 'My team': 'Your budget, policy and keys'};
+  Evals: 'Compare prompt versions across models', Shadow: 'Try a model on live traffic without affecting users', Traces: 'Every request through the gateway', 'Try it': 'Send requests to the gateway and the refund agent', 'My team': 'Your budget, policy and keys', 'Control panel': 'Change the rules and watch the gateway follow them'};
 function Palette({commands, onClose}) {
   const [query, setQuery] = useState(''), [index, setIndex] = useState(0);
   const items = query ? commands.map(c => [commandScore(c.label, query, c.words || []), c]).filter(x => x[0] > 0).sort((a, b) => b[0] - a[0]).map(x => x[1]) : commands;
@@ -606,7 +606,43 @@ function Palette({commands, onClose}) {
 }
 
 const SUPER = {Dashboard: [Dashboard, 'layout-dashboard'], Teams: [Teams, 'users'], Prompts: [Prompts, 'file-text'], Evals: [Evals, 'flask-conical'], Shadow: [Shadow, 'shuffle'], Traces: [Traces, 'activity']};
-const NAV = [['Monitor', ['Dashboard', 'My team', 'Traces']], ['Manage', ['Teams', 'Prompts']], ['Improve', ['Evals', 'Shadow']], ['Demo', ['Try it']]];
+/* The admin controls a visitor may really use: one sandbox team, hard ceilings, resets itself. */
+function Panel({go}) {
+  const [state, setState] = useState(null), [form, setForm] = useState(null), [text, setText] = useState(''), [key, setKey] = useState(null);
+  const show = s => { setState(s); setForm({routing_policy: s.routing_policy, topics: s.blocked_topics.join(', '), budget_inr: s.budget_inr, rpm: s.rpm, cache_enabled: s.cache_enabled});
+    setText(s.versions.find(v => v.version === s.production_version).text); };
+  useEffect(() => { fetch('/api/demo/panel').then(r => r.json()).then(show).catch(() => notify('Could not load the sandbox. Refresh the page.')); }, []);
+  const send = (path, body, message) => post('/api/demo/panel/' + path, body).then(s => { show(s); notify(message); }, x => notify(x.message));
+  if (!state) return html`<div class="card"><${Skeleton}/></div>`;
+  const set = patch => setForm(f => ({...f, ...patch}));
+  const savePolicy = e => { e.preventDefault(); send('policy', {routing_policy: form.routing_policy, blocked_topics: form.topics.split(',').map(x => x.trim()).filter(Boolean),
+    budget_inr: +form.budget_inr, rpm: +form.rpm, cache_enabled: form.cache_enabled}, 'Saved. It applies within 3 seconds.'); };
+  return html`<p class="muted">No password needed. These are the real controls, on a sandbox team (${state.team}) with a spending ceiling. Change something, then check it in Try it. Settings reset after 15 minutes.</p>
+  <div class="bento">
+    <${Card} title="Team policy" note="Routing, limits, blocked topics and cache" span=${6}>
+      <form class="form" onSubmit=${savePolicy}>
+        <label class="field">Routing policy<select value=${form.routing_policy} onChange=${e => set({routing_policy: e.target.value})}><option value="cheapest">cheapest</option><option value="fastest">fastest</option><option value="best_quality">best quality</option></select></label>
+        <label class="field">Blocked topics, comma separated (up to 5)<input value=${form.topics} onChange=${e => set({topics: e.target.value})}/></label>
+        <div class="two"><label class="field">Budget INR (0 to 10)<input type="number" step="any" min="0" max="10" value=${form.budget_inr} onChange=${e => set({budget_inr: e.target.value})} required/></label>
+          <label class="field">Requests a minute (1 to 30)<input type="number" min="1" max="30" value=${form.rpm} onChange=${e => set({rpm: e.target.value})} required/></label></div>
+        <label class="field">Cache<select value=${form.cache_enabled ? 'on' : 'off'} onChange=${e => set({cache_enabled: e.target.value === 'on'})}><option value="on">on</option><option value="off">off</option></select></label>
+        <div class="actions"><button class="btn primary">Save policy</button><button type="button" class="btn" onClick=${() => send('reset', {}, 'Back to the defaults.')}>Reset</button></div></form>
+      <p class="steplog">To see it work: block the word "cricket" and ask about cricket, or set the budget to 0 and send any question.</p><//>
+    <${Card} title="Prompt versions" note=${'sandbox_reply, live version v' + state.production_version} span=${6}>
+      <form class="form" onSubmit=${e => { e.preventDefault(); send('prompt', {text}, 'Saved as a new version and made live.'); }}>
+        <label class="field">Instructions to the model<textarea rows="4" maxLength="400" value=${text} onChange=${e => setText(e.target.value)} required></textarea></label>
+        <div class="actions"><button class="btn primary">Save as new version and make live</button></div></form>
+      <div class="versions">${state.versions.map(v => html`<div class=${'version' + (v.version === state.production_version ? ' live' : '')} key=${v.version}>
+        <div class="versionhead"><b>v${v.version}</b>${v.version === state.production_version ? html`<${Badge} tone="ok">live<//>` : html`<button type="button" class="btn sm" onClick=${() => send('promote', {version: v.version}, 'v' + v.version + ' is live.')}>Make live</button>`}</div>
+        <pre class="tmpl">${v.text}</pre></div>`)}</div><//>
+    <${Card} title="API key" note="Call the gateway from your own machine; the sandbox budget and rate limit apply" span=${12}>
+      <div class="actions"><button type="button" class="btn primary" onClick=${() => post('/api/demo/panel/key', {}).then(setKey, x => notify(x.message))}>Create a sandbox key</button>
+        <button type="button" class="btn" onClick=${() => go('Try it')}>Open Try it</button></div>
+      ${key && html`<div class="secret"><code>${key.api_key}</code><button type="button" class="btn sm" onClick=${() => copyText(key.api_key)}>Copy</button></div>
+        <pre class="tmpl">${'curl ' + key.gateway + '/v1/chat/completions -H "Authorization: Bearer ' + key.api_key + '" -H "Content-Type: application/json" -d \'{"model":"auto","messages":[{"role":"user","content":"Where is my order?"}]}\''}</pre>`}<//>
+  </div>`;
+}
+const NAV = [['Monitor', ['Dashboard', 'My team', 'Traces']], ['Manage', ['Control panel', 'Teams', 'Prompts']], ['Improve', ['Evals', 'Shadow']], ['Demo', ['Try it']]];
 function App() {
   const [tab, setTab] = useState(''), [ok, setOk] = useState(!!token), [me, setMe] = useState(null), [loginError, setLoginError] = useState('');
   const [palette, setPalette] = useState(false), [toast, setToast] = useState(null);
@@ -631,6 +667,7 @@ function App() {
     <p class="muted small">The token stays in this browser tab and is cleared on sign out.</p></div></div>${toastBox}`;
   if (!me) return html`<div class="login"><p class="muted">Loading...</p></div>`;
   const tabs = me.role === 'super_admin' ? {...SUPER} : {'My team': [() => html`<${MyTeam} id=${me.team_id}/>`, 'key-round'], Traces: SUPER.Traces};
+  if (token === 'guest') tabs['Control panel'] = [Panel, 'key-round'];
   if (token === 'guest' || me.role === 'super_admin') tabs['Try it'] = [TryIt, 'circle-check'];
   const current = tabs[tab] ? tab : Object.keys(tabs)[0], View = tabs[current][0];
   const commands = [

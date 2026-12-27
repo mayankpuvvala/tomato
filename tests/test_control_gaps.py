@@ -86,6 +86,12 @@ def test_token_budget_can_be_set_and_cleared(stack):
     assert ok(admin(stack, "PATCH", f"/admin/teams/{team['id']}", json={"token_budget": None}))["token_budget"] is None
 
 
+def test_shadow_judge_rating():
+    from tomato.workers.evals import rating
+    assert rating("8") == 0.8 and rating(" 10/10. ") == 1.0 and rating("0") == 0.0
+    assert rating("Five") is None and rating("11") is None and rating("") is None
+
+
 def test_shadow_report_lists_samples(stack):
     team = make_team(stack, name=uid("shadow"))
     ok(admin(stack, "PATCH", f"/admin/teams/{team['id']}", json={"shadow": {"model": GROQ, "pct": 100}}))

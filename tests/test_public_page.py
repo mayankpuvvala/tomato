@@ -1,4 +1,6 @@
 """The public front page: visitors can try the services and look at the dashboard, and change nothing."""
+import time
+
 import httpx
 import pytest
 
@@ -49,6 +51,26 @@ def test_guest_reads_but_cannot_change(site):
         response = httpx.request(method, site.control + path, headers=GUEST, json=body)
         assert response.status_code == 403, (method, path, response.text)
     assert httpx.post(f"{site.control}/mcp", headers=GUEST, json={}).status_code == 401
+
+
+def test_visitor_controls_only_the_sandbox(site):
+    panel = f"{site.control}/api/demo/panel"
+    before = httpx.get(panel).json()
+    assert before["team"] == "demo-playground" and before["production_version"] == 1
+    policy = {"routing_policy": "fastest", "blocked_topics": ["cricket"], "budget_inr": 5, "rpm": 20,
+              "cache_enabled": False}
+    assert httpx.post(panel + "/policy", json=policy).json()["blocked_topics"] == ["cricket"]
+    assert httpx.post(panel + "/policy", json={**policy, "budget_inr": 5000}).status_code == 422
+    assert httpx.post(panel + "/policy", json={**policy, "rpm": 5000}).status_code == 422
+    time.sleep(4)  # the gateway keeps a key's team for AUTH_CACHE_S
+    refused = httpx.post(f"{site.control}/api/demo/chat", json={"message": "who won the cricket match"}, timeout=60)
+    assert refused.status_code == 400 and "blocked topic" in refused.text
+    saved = httpx.post(panel + "/prompt", json={"text": "Answer in French."}).json()
+    assert saved["production_version"] == 2
+    assert httpx.post(panel + "/promote", json={"version": 1}).json()["production_version"] == 1
+    assert httpx.post(panel + "/key", json={}).json()["api_key"].startswith("tomato_team_")
+    after = httpx.post(panel + "/reset", json={}).json()
+    assert after["blocked_topics"] == ["gambling", "politics"] and len(after["versions"]) == 1
 
 
 def test_public_page_is_rate_limited(site):

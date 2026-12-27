@@ -405,10 +405,10 @@ async def shadow_report():
         "SELECT primary_model, shadow_model, COUNT(*) samples, COUNT(error) errors, AVG(similarity) avg_similarity, "
         "AVG(primary_latency_ms) primary_latency_ms, AVG(shadow_latency_ms) shadow_latency_ms, "
         "SUM(primary_cost_inr)::float8 primary_cost_inr, SUM(shadow_cost_inr)::float8 shadow_cost_inr "
-        "FROM shadow_results GROUP BY 1,2")
+        "FROM shadow_results WHERE scored_by='meaning' GROUP BY 1,2")
     samples = await pool.fetch(
         "SELECT request_id, primary_model, shadow_model, primary_output, shadow_output, similarity, error "
-        "FROM shadow_results ORDER BY id DESC LIMIT 20")
+        "FROM shadow_results WHERE scored_by='meaning' ORDER BY id DESC LIMIT 20")
     return {"summary": [dict(r) for r in summary], "samples": [dict(r) for r in samples]}
 
 
