@@ -200,7 +200,7 @@ function Dashboard({go}) {
     <${Segment} label="Time window" value=${hours} options=${WINDOWS} onChange=${setHours}/></div>
   <div class="kpis">
     <${Kpi} k=${1} label=${'Requests (' + label + ')'} value=${s.requests.toLocaleString()} icon="activity" hint=${'INR ' + n(totalSpend, 2) + ' spent'} values=${view.spark.count}/>
-    <${Kpi} k=${2} label="Gateway added, typical" value=${n(s.overhead_p50_ms, 0)} unit="ms" icon="gauge" hint=${'p95 ' + n(s.overhead_p95_ms, 0) + ' ms. With the model: p95 ' + n(s.p95_ms, 0) + ' ms'} values=${view.spark.over}/>
+    <${Kpi} k=${2} label="Gateway added, typical" value=${n(s.overhead_p50_ms, 0)} unit="ms" icon="gauge" hint=${'median. With the model: p50 ' + n(s.p50_ms, 0) + ', p95 ' + n(s.p95_ms, 0) + ' ms'} values=${view.spark.over}/>
     <${Kpi} k=${3} label="Cache hit rate" value=${n(s.cache_hit_rate * 100, 1) + '%'} icon="database" hint="of cache lookups" values=${view.spark.cache}/>
     <${Kpi} k=${4} label="Error rate" value=${n(s.error_rate * 100, 2) + '%'} icon="triangle-alert" hint=${s.errors + ' server errors, ' + s.fallbacks + ' fallbacks'} values=${view.spark.errors}/>
   </div>
