@@ -92,4 +92,4 @@ Every run and setup: [docs/loadtest-railway.md](docs/loadtest-railway.md). `pyth
 
 ## More
 
-[System design](docs/ARCHITECTURE.md) · [Design choices](docs/DECISIONS.md) · [Demo commands](docs/DEMO.md) · [Interface spec](docs/SPEC.md) · [Reference](docs/REFERENCE.md) · [Status](docs/PROGRESS.md)
+[System design](docs/ARCHITECTURE.md) · [Design choices](docs/DECISIONS.md) · [Demo commands](docs/DEMO.md) · [Interface spec](docs/SPEC.md) · [Reference](docs/REFERENCE.md)

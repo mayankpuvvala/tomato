@@ -1,4 +1,4 @@
-"""Regression tests for the ten findings of test round 1 (docs/TEST-ROUNDS.md)."""
+"""Regression tests for the ten findings of test round 1."""
 import re
 from pathlib import Path
 

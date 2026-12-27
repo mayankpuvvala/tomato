@@ -573,7 +573,7 @@ const PARTS = [['shuffle', 'Routing and fallback', 'Cheapest, fastest or best-qu
 function Landing({onExplore}) {
   return html`<main class="landing">
     <div class="pagehead"><div class="brand"><span class="logo"><${Icon} name="zap"/></span>Tomato AI Platform</div>
-      <div class="actions"><button type="button" class="btn primary" onClick=${onExplore}><${Icon} name="layout-dashboard"/>Open the dashboard</button></div></div>
+      <div class="actions"><a class="btn" href="https://youtu.be/D2dKXloKeJA" target="_blank" rel="noreferrer">Watch the 3-minute video</a><button type="button" class="btn primary" onClick=${onExplore}><${Icon} name="layout-dashboard"/>Open the dashboard</button></div></div>
     <section class="hero"><p class="eyebrow">AI gateway, control plane and refund agent</p>
       <h1>One gateway between product teams and AI providers</h1>
       <p class="muted">Routing, fallback, budgets, guardrails, caching and traces behind one OpenAI-compatible API. Try it below. The dashboard is open to view, with no password.</p></section>
@@ -677,7 +677,7 @@ function App() {
   return html`<div class="shell">
     <aside class="sidebar"><div class="brand"><span class="logo"><${Icon} name="zap"/></span><span>Tomato AI Platform</span></div>
       <nav aria-label="Sections">${NAV.map(([group, names]) => names.some(t => tabs[t]) && html`<div class="navgroup" key=${group}><h3>${group}</h3>${names.filter(t => tabs[t]).map(t => html`<button key=${t} class=${'navitem' + (t === current ? ' on' : '')} aria-current=${t === current ? 'page' : undefined} onClick=${() => setTab(t)}><${Icon} name=${tabs[t][1]}/>${t}</button>`)}</div>`)}</nav>
-      <div class="foot"><p class="role muted">${token === 'guest' ? 'Read-only view' : me.role === 'super_admin' ? 'Platform admin' : 'Team admin'}</p>
+      <div class="foot"><p class="role muted">${token === 'guest' ? 'Visitor view' : me.role === 'super_admin' ? 'Platform admin' : 'Team admin'}</p>
         <button class="navitem" onClick=${signOut}><${Icon} name="log-out"/>${token === 'guest' ? 'Home' : 'Sign out'}</button></div></aside>
     <div class="content"><header class="topbar"><div><h1>${current}</h1><p class="muted sub">${SUBTITLE[current]}</p></div>
       <button class="btn search" onClick=${() => setPalette(true)}><${Icon} name="search"/><span>Search commands</span><kbd>Ctrl K</kbd></button></header>

@@ -1,7 +1,0 @@
-# Open items (2026-12-24)
-
-| # | Item | Detail |
-|---|------|--------|
-| 2 | Groq free quota | 100 requests a day and 10 a minute per key for `openai/gpt-oss-20b` (the per-minute limit was hit in a live run on 2026-12-26; requests fell back to Gemini). Once used up, ordinary requests fall back to Gemini and evals pinned to that model fail until it resets |
-| 3 | Cache misses some rewordings | 18 of 30 same-answer pairs hit in `scripts/cache_eval.py`, chosen over the risk of wrong answers |
-

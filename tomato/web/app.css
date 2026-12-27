@@ -275,6 +275,8 @@ h2 { font-size: 15px; }
 .btn { border-radius: 9px; }
 input, select, textarea, .searchbox { border-radius: 9px; }
 input:focus, select:focus, textarea:focus, .searchbox:focus-within { box-shadow: 0 0 0 3px var(--brand-soft); }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: none; }
+.searchbox input:focus { box-shadow: none; }
 .shell { grid-template-columns: 244px minmax(0, 1fr); }
 .navgroup { display: flex; flex-direction: column; gap: 2px; }
 .navgroup h3 { margin: 14px 10px 4px; }
@@ -351,3 +353,7 @@ dialog::backdrop { background: oklch(0.3 0.02 80 / 28%); }
 li i.s0 { background: var(--c1); } li i.s1 { background: var(--c2); } li i.s2 { background: var(--c3); } li i.s3 { background: var(--c4); }
 @media (max-width: 1100px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .kpis .stat { border-top: 0; } }
 @media (max-width: 600px) { .kpis { grid-template-columns: minmax(0, 1fr); } }
+a.btn { text-decoration: none; color: inherit; }
+.card > .form { display: flex; flex-direction: column; gap: 14px; }
+.card > .versions { margin-top: 14px; }
+.card > .secret, .card > pre.tmpl { margin-top: 12px; }

@@ -7,3 +7,11 @@ __pycache__/
 .pytest_cache/
 node_modules/
 .env.railway
+# working notes, kept on this machine only
+docs/AUDIT.md
+docs/BLOCKERS.md
+docs/PROGRESS.md
+docs/QA-REPORT.md
+docs/TEST-ROUNDS.md
+docs/REQUIREMENTS.md
+docs/UI.md
