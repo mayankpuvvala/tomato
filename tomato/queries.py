@@ -21,6 +21,8 @@ async def stats(pool, hours=24, team_id=None):
         f"SELECT COUNT(*) n, COUNT(*) FILTER (WHERE status >= 500) errors, "
         f"percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) p50, "
         f"percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) p95, "
+        f"percentile_cont(0.5) WITHIN GROUP (ORDER BY (data->>'overhead_ms')::float8) o50, "
+        f"percentile_cont(0.95) WITHIN GROUP (ORDER BY (data->>'overhead_ms')::float8) o95, "
         f"AVG(CASE WHEN cache_hit THEN 1.0 ELSE 0 END) "  # hits / lookups, as in /metrics
         f"FILTER (WHERE data->>'cache' IN ('hit','miss')) hit_rate, "
         f"COUNT(*) FILTER (WHERE fallback) fallbacks FROM traces WHERE {where}", hours, team_id)
@@ -40,7 +42,8 @@ async def stats(pool, hours=24, team_id=None):
         f"JOIN teams t ON t.id=r.team_id GROUP BY t.id, 3, 4 ORDER BY t.id, 3, 4", hours, team_id)
     return {"requests": head["n"], "errors": head["errors"],
             "error_rate": head["errors"] / head["n"] if head["n"] else 0,
-            "p50_ms": head["p50"], "p95_ms": head["p95"], "cache_hit_rate": float(head["hit_rate"] or 0),
+            "p50_ms": head["p50"], "p95_ms": head["p95"],
+            "overhead_p50_ms": head["o50"], "overhead_p95_ms": head["o95"], "cache_hit_rate": float(head["hit_rate"] or 0),
             "fallbacks": head["fallbacks"],
             "spend_by_team": [{"team_id": r["team_id"], "team": r["team"], "cost_inr": float(r["cost_inr"])} for r in spend],
             "provider_failures": {r["p"]: r["n"] for r in failures},

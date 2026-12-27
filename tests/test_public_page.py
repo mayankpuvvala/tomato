@@ -31,6 +31,11 @@ def test_visitor_can_wake_and_ask(site):
     assert agent.status_code == 200 and agent.json()["tools"] == []
 
 
+def test_visitor_picks_only_listed_prompts(site):
+    bad = httpx.post(f"{site.control}/api/demo/chat", json={"message": "hi", "prompt": "some_other_prompt"}, timeout=60)
+    assert bad.status_code == 422
+
+
 def test_guest_reads_but_cannot_change(site):
     for path in ("/admin/me", "/admin/teams", "/admin/stats", "/admin/traces", "/admin/prompts"):
         assert httpx.get(site.control + path, headers=GUEST).status_code == 200, path

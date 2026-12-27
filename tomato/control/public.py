@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from .. import config, db
 
 TEAM = "demo-playground"
+PROMPTS = "^(|order_status_reply|complaint_triage|refund_decision)$"  # the saved prompts a visitor may use
 router = APIRouter(prefix="/api/demo")
 _hits = collections.deque()
 
@@ -81,6 +82,7 @@ async def wake():
 class Ask(BaseModel):
     message: str = Field(min_length=1, max_length=500)
     fail_provider: str = Field("", pattern="^(|gemini|groq|openai)$")
+    prompt: str = Field("", pattern=PROMPTS)
 
 
 @router.post("/chat")
@@ -90,11 +92,13 @@ async def chat(body: Ask, request: Request):
     headers = {"Authorization": "Bearer " + await _team_key(request.app)}
     if body.fail_provider:
         headers["X-Tomato-Chaos"] = "fail-provider=" + body.fail_provider
+    payload = {"model": "auto", "max_tokens": 300, "messages": [{"role": "user", "content": body.message}]}
+    if body.prompt:  # the registry's production version supplies the messages
+        payload.update(messages=[], prompt={"name": body.prompt, "variables": {"question": body.message}})
     started = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.post(_urls()[0] + "/v1/chat/completions", headers=headers, json={
-                "model": "auto", "max_tokens": 300, "messages": [{"role": "user", "content": body.message}]})
+            response = await client.post(_urls()[0] + "/v1/chat/completions", headers=headers, json=payload)
         data = response.json()
     except (httpx.HTTPError, ValueError):
         raise HTTPException(502, "the gateway did not answer; try again in a few seconds")

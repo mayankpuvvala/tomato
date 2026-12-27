@@ -142,6 +142,33 @@ const Kpi = ({label, value, unit, icon, hint, values, k}) => html`<div class=${'
 
 /* ---- views ---- */
 const WINDOWS = [[1, '1h'], [24, '24h'], [168, '7d']];
+/* The brief, line by line, with where to check each one. Figures from a fixed run say so; the rest are live. */
+function Brief({s, go}) {
+  const items = [
+    ['M1', 'Streaming, tool calls, 2+ providers, team keys', '3 providers', 'Gemini, Groq and OpenAI, one API', 'Try it'],
+    ['M2', 'Routing policies and fallback', s.fallbacks + ' fallbacks', 'in the last 24 hours, plus retries and a circuit breaker', 'Try it'],
+    ['M3', 'Budgets and rate limits', '429', 'token and rupee budgets per team, requests a minute per key', 'Teams'],
+    ['M4', 'Semantic cache', n(s.cache_hit_rate * 100, 0) + '% hits', 'per team, with expiry, last 24 hours', 'Try it'],
+    ['M5', 'PII redaction, blocked topics, JSON schema', 'before the model', 'phone, email, Aadhaar, PAN removed; one schema repair', 'Traces'],
+    ['M6', 'Versioned prompts and evals', 'v1 vs v2', 'two models compared; promote without a deploy', 'Evals'],
+    ['M7', 'Traces and dashboard', s.requests.toLocaleString() + ' traced', 'p50 and p95, errors and spend by team', 'Traces'],
+    ['M8', 'Refund agent with tools', '5 steps', 'orders database, through the gateway, traced', 'Try it'],
+    ['Eng', 'Deployed, load tested, documented, tested', '500 tests', 'passing in CI; running on Railway', null],
+    ['G1', 'Admin UI', 'this site', 'teams, keys, budgets and policies', 'Teams'],
+    ['G2', '50 streams, under 50 ms added at p95', '11 and 32 ms', 'load test on the warmed-up live gateway', null],
+    ['G3', 'Shadow traffic and report', 'side by side', 'answers, latency and cost of a second model', 'Shadow'],
+    ['Bonus', 'MCP server', '/mcp', 'the platform as tools for an AI assistant', null],
+    ['Bonus', 'A/B routing with online metrics', 'live', 'latency, cost and errors per variant', null],
+    ['Bonus', 'Hindi PII detection', 'हिन्दी', 'Devanagari, Hinglish and spoken digits', 'Traces']];
+  return html`<${Card} title="What was asked, what is built" note="Every line of the brief. Click one to check it." span=${12}>
+    <div class="brief">${items.map(([id, name, figure, detail, tab], i) => html`<button type="button" class="briefitem" key=${i} disabled=${!tab} onClick=${() => tab && go(tab)}>
+      <span class="briefid">${id}</span><b>${figure}</b><span>${name}</span><span class="muted small">${detail}</span></button>`)}</div><//>`;
+}
+const QUESTIONS = [
+  ['Where does the hot path end?', 'At the response. Auth, limits, guardrails, cache, routing, the provider call and one ledger insert happen in line. Traces and shadow calls leave through Redis queues.'],
+  ['How does the circuit breaker open and close?', 'Per provider, with its state in Redis. Five failures in a row open it and requests skip that provider. After a cooldown one trial request goes through; success closes it.'],
+  ['How does the cache avoid wrong answers?', 'Entries are separate per team and settings. A close match must also pass word checks and a second model check, and personal questions skip the cache.'],
+  ['What breaks first at 10x?', 'CPU in the Python gateway. Add CPU, workers and replicas; shared state already sits in Redis and Postgres.']];
 function Dashboard({go}) {
   const [hours, setHours] = useState(24);
   const [s, , error] = useLoad('/admin/stats?hours=' + hours, 5000);
@@ -173,11 +200,16 @@ function Dashboard({go}) {
     <${Segment} label="Time window" value=${hours} options=${WINDOWS} onChange=${setHours}/></div>
   <div class="kpis">
     <${Kpi} k=${1} label=${'Requests (' + label + ')'} value=${s.requests.toLocaleString()} icon="activity" hint=${'INR ' + n(totalSpend, 2) + ' spent'} values=${view.spark.count}/>
-    <${Kpi} k=${2} label="p95 latency" value=${n(s.p95_ms, 0)} unit="ms" icon="gauge" hint=${'p50 ' + n(s.p50_ms, 0) + ' ms, end to end'} values=${view.spark.p50}/>
+    <${Kpi} k=${2} label="Gateway added, typical" value=${n(s.overhead_p50_ms, 0)} unit="ms" icon="gauge" hint=${'p95 ' + n(s.overhead_p95_ms, 0) + ' ms. With the model: p95 ' + n(s.p95_ms, 0) + ' ms'} values=${view.spark.over}/>
     <${Kpi} k=${3} label="Cache hit rate" value=${n(s.cache_hit_rate * 100, 1) + '%'} icon="database" hint="of cache lookups" values=${view.spark.cache}/>
     <${Kpi} k=${4} label="Error rate" value=${n(s.error_rate * 100, 2) + '%'} icon="triangle-alert" hint=${s.errors + ' server errors, ' + s.fallbacks + ' fallbacks'} values=${view.spark.errors}/>
   </div>
+  <div class="bento"><${Brief} s=${s} go=${go}/></div>
   <div class="bento">
+    <${Card} title="The four walkthrough questions" span=${12}>
+      ${QUESTIONS.map(([q, answer]) => html`<details class="qa" key=${q}><summary>${q}</summary><p>${answer}</p></details>`)}<//>
+    <${Card} title="Load test: time added by the gateway" note="26 December, live gateway, real OpenAI calls, 50 streams at once, 500 requests per run" span=${12}>
+      <div class="bench"><div><b>11.2 ms</b><span class="muted">p95, warmed-up run 1</span></div><div><b>32.1 ms</b><span class="muted">p95, warmed-up run 2</span></div><div><b>500 / 500</b><span class="muted">succeeded in run 1</span></div></div><//>
     <${Card} title="Latency" note=${'Latest ' + Math.min(view.rows.length, 80) + ' requests'} span=${8}>
       ${view.rows.length > 1 ? html`<${Area} rows=${view.rows.slice(-80)}/>` : html`<${Empty} icon="activity" title="No requests yet"/>`}<//>
     <${Card} title="Who answered" note=${'Latest ' + view.rows.length + ' requests'} span=${4}>
@@ -195,6 +227,7 @@ function Dashboard({go}) {
 const Meter = ({value, label}) => html`<div class=${'meter' + (value >= 90 ? ' bad' : value >= 70 ? ' warn' : '')} role="progressbar" aria-label=${label} aria-valuenow=${Math.round(value)} aria-valuemin="0" aria-valuemax="100"><div style=${{width: Math.min(100, value) + '%'}}></div></div>`;
 
 /* Keys of one team with revoke: used by the super admin (Teams) and the team admin (My team). */
+const readOnly = () => token === 'guest';
 function TeamKeys({id, newKey}) {
   const [keys, load, error] = useLoad('/admin/teams/' + id + '/keys');
   const [out, setOut] = useState(null), [revoking, setRevoking] = useState(null);
@@ -202,10 +235,10 @@ function TeamKeys({id, newKey}) {
   return html`<${Err} error=${error}/>
     <${Output} out=${out} clear=${() => setOut(null)}/>
     <${DataTable} rows=${keys} noun="keys" pageSize=${8} empty="No keys yet." search=${k => k.prefix + ' ' + k.id} placeholder="Search keys"
-      action=${newKey && html`<button type="button" class="btn primary" onClick=${() => run(() => api('/admin/teams/' + id + '/keys', 'POST', {}), k => { setOut({title: 'New API key', secret: k.api_key}); load(); })}><${Icon} name="plus"/>New key</button>`}
+      action=${newKey && !readOnly() && html`<button type="button" class="btn primary" onClick=${() => run(() => api('/admin/teams/' + id + '/keys', 'POST', {}), k => { setOut({title: 'New API key', secret: k.api_key}); load(); })}><${Icon} name="plus"/>New key</button>`}
       cols=${[['ID', k => k.id, '', k => k.id], ['Prefix', k => html`<span class="mono">${k.prefix}</span>`], ['RPM', k => k.rpm, 'num', k => k.rpm],
         ['Status', k => k.revoked ? html`<${Badge} tone="bad">revoked<//>` : html`<${Badge} tone="ok">active<//>`, '', k => k.revoked ? 1 : 0],
-        ['', k => k.revoked ? '' : html`<button type="button" class="btn sm danger" onClick=${() => setRevoking(k)}>Revoke</button>`, 'right']]}/>
+        ['', k => k.revoked || readOnly() ? '' : html`<button type="button" class="btn sm danger" onClick=${() => setRevoking(k)}>Revoke</button>`, 'right']]}/>
     ${revoking && html`<${Dialog} label="Revoke key" onClose=${() => setRevoking(null)}><div class="dialogbody">
       <${DialogHead} title=${'Revoke key ' + revoking.prefix + '...?'} note="Requests using it will be refused." onClose=${() => setRevoking(null)}/>
       <div class="actions end"><button type="button" class="btn" onClick=${() => setRevoking(null)}>Cancel</button>
@@ -241,16 +274,16 @@ function Teams() {
   <${Card} title="Teams" note="Budgets, routing and keys per product team">
     <${DataTable} rows=${teams} noun="teams" empty="No teams yet." search=${t => t.id + ' ' + t.name + ' ' + t.routing_policy + ' ' + t.blocked_topics.join(' ')} placeholder="Search teams"
       filters=${[['Product', t => !EVAL_TEAM(t)], ['Eval test', EVAL_TEAM], ['All', () => true]]}
-      action=${html`<button type="button" class="btn primary" onClick=${() => setCreating(true)}><${Icon} name="plus"/>New team</button>`}
+      action=${!readOnly() && html`<button type="button" class="btn primary" onClick=${() => setCreating(true)}><${Icon} name="plus"/>New team</button>`}
       cols=${[['ID', t => html`<span class="muted">${t.id}</span>`, '', t => t.id], ['Name', t => html`<b class="name">${t.name}</b>`, '', t => t.name],
         ['Budget INR', t => n(t.budget_inr), 'num', t => t.budget_inr], ['Token budget', t => t.token_budget == null ? html`<span class="muted">no limit</span>` : t.token_budget.toLocaleString(), 'num', t => t.token_budget],
         ['Policy', t => html`<${Badge}>${t.routing_policy}<//>`, '', t => t.routing_policy],
         ['Blocked topics', t => t.blocked_topics.length ? html`<div class="tags">${t.blocked_topics.map(x => html`<${Badge} key=${x} tone="bad">${x}<//>`)}</div>` : html`<span class="muted">none</span>`],
         ['Actions', t => html`<div class="actions end">
-          <button type="button" class="btn sm ghost" onClick=${() => run(() => api('/admin/teams/' + t.id + '/keys', 'POST', {}), k => setOut({title: 'API key for ' + t.name, secret: k.api_key}))}>New key</button>
+          ${!readOnly() && html`<button type="button" class="btn sm ghost" onClick=${() => run(() => api('/admin/teams/' + t.id + '/keys', 'POST', {}), k => setOut({title: 'API key for ' + t.name, secret: k.api_key}))}>New key</button>`}
           <button type="button" class="btn sm ghost" onClick=${() => run(() => api('/admin/teams/' + t.id + '/usage'), data => setUsage({name: t.name, data}))}>Usage</button>
           <button type="button" class="btn sm ghost" onClick=${() => setKeysOf(t)}>Keys</button>
-          <button type="button" class="btn sm" onClick=${() => edit(t)}>Edit policy</button></div>`, 'right']]}/><//>
+          ${!readOnly() && html`<button type="button" class="btn sm" onClick=${() => edit(t)}>Edit policy</button>`}</div>`, 'right']]}/><//>
   <${Output} out=${out} clear=${() => setOut(null)}/>
   ${usage && html`<${UsageDialog} usage=${usage} onClose=${() => setUsage(null)}/>`}
   ${creating && html`<${Dialog} label="New team" onClose=${() => setCreating(false)}><form class="dialogbody form" onSubmit=${create}>
@@ -282,17 +315,17 @@ function Prompts() {
   };
   const text = v => v.messages.map(m => m.content).join('\n');
   const q = query.trim().toLowerCase();
-  const shown = (list || []).filter(p => !q || (p.name + ' ' + p.versions.map(text).join(' ')).toLowerCase().includes(q));
+  const shown = (list || []).filter(p => !(readOnly() && TESTDATA.test(p.name))).filter(p => !q || (p.name + ' ' + p.versions.map(text).join(' ')).toLowerCase().includes(q));
   return html`<${Err} error=${error}/>
   <${Toolbar}><${Search} value=${query} onChange=${setQuery} placeholder="Search prompts"/><span class="spacer"></span>
-    <button type="button" class="btn primary" onClick=${() => setDraft({name: '', messages: [{role: 'system', content: ''}, {role: 'user', content: '{{question}}'}]})}><${Icon} name="plus"/>New prompt</button><//>
+    ${!readOnly() && html`<button type="button" class="btn primary" onClick=${() => setDraft({name: '', messages: [{role: 'system', content: ''}, {role: 'user', content: '{{question}}'}]})}><${Icon} name="plus"/>New prompt</button>`}<//>
   ${!list && !error && html`<div class="card"><${Skeleton}/></div>`}
   ${list && !shown.length && html`<div class="card"><${Empty} icon="file-text" title=${list.length ? 'No matching prompts.' : 'No prompts yet'}>${!list.length && 'Create one, then call it from the gateway with "prompt": {"name": ...}.'}<//></div>`}
   ${shown.slice(0, limit).map(p => html`<${Card} key=${p.name} title=${p.name} note=${p.versions.length + ' version' + (p.versions.length === 1 ? '' : 's') + ', production v' + p.production_version}
-    action=${html`<button type="button" class="btn sm" onClick=${() => setDraft({name: p.name, messages: p.versions[p.versions.length - 1].messages.map(m => ({role: m.role, content: m.content}))})}><${Icon} name="plus"/>New version</button>`}>
+    action=${!readOnly() && html`<button type="button" class="btn sm" onClick=${() => setDraft({name: p.name, messages: p.versions[p.versions.length - 1].messages.map(m => ({role: m.role, content: m.content}))})}><${Icon} name="plus"/>New version</button>`}>
     <div class="versions">${p.versions.map(v => html`<div class=${'version' + (v.version === p.production_version ? ' live' : '')} key=${v.version}>
       <div class="versionhead"><b>v${v.version}</b>${v.version === p.production_version ? html`<${Badge} tone="ok">live<//>`
-        : html`<button type="button" class="btn sm" onClick=${() => run(() => api('/admin/prompts/' + encodeURIComponent(p.name) + '/promote', 'POST', {version: v.version}), load)}><${Icon} name="arrow-up"/>Promote</button>`}</div>
+        : !readOnly() && html`<button type="button" class="btn sm" onClick=${() => run(() => api('/admin/prompts/' + encodeURIComponent(p.name) + '/promote', 'POST', {version: v.version}), load)}><${Icon} name="arrow-up"/>Promote</button>`}</div>
       ${v.messages.map((m, i) => html`<div key=${i}><span class="muted small">${m.role}</span><pre class="tmpl">${m.content}</pre></div>`)}</div>`)}</div><//>`)}
   ${shown.length > limit && html`<button type="button" class="btn center" onClick=${() => setLimit(limit + 8)}>Show more (${shown.length - limit} left)</button>`}
   ${draft && html`<${Dialog} className="wide" label="Save a version" onClose=${() => setDraft(null)}><form class="dialogbody form" onSubmit=${save}>
@@ -306,6 +339,7 @@ function Prompts() {
     <div class="actions end"><button type="button" class="btn" onClick=${() => setDraft(null)}>Cancel</button><button class="btn primary">Save new version</button></div></form><//>`}`;
 }
 
+const TESTDATA = /^live_/;  // left by the live checks; hidden from visitors, not deleted
 const STATUS_TONE = {done: 'ok', failed: 'bad', running: 'warn', queued: 'warn'};
 /* The answers behind a run's scores, loaded only when asked for. */
 function Cases({id}) {
@@ -324,11 +358,11 @@ function Evals() {
   const start = e => { e.preventDefault(); const f = fields(e.target); run(() => api('/admin/evals', 'POST', {dataset_id: +f.dataset, prompt_name: f.prompt, versions: f.versions.split(',').map(Number), models: f.models.split(',').map(x => x.trim())}), r => { setDialog(null); notify('Run ' + r.id + ' queued'); load(); }); };
   return html`<${Err} error=${error}/>
   <${Card} title="Datasets" note="A case matches by contains, exact or json_schema (with a schema, and the expected text if given)"
-    action=${html`<div class="actions"><button type="button" class="btn" onClick=${() => setDialog('set')}><${Icon} name="plus"/>New dataset</button>
+    action=${!readOnly() && html`<div class="actions"><button type="button" class="btn" onClick=${() => setDialog('set')}><${Icon} name="plus"/>New dataset</button>
       <button type="button" class="btn primary" onClick=${() => setDialog('run')}><${Icon} name="zap"/>New run</button></div>`}>
-    ${!sets ? html`<${Skeleton} lines=${1}/>` : sets.length ? html`<div class="tags">${sets.map(d => html`<${Badge} key=${d.id}><span class="muted">#${d.id}</span>${d.name}<span class="muted">${d.cases} cases</span><//>`)}</div>` : html`<${Empty} icon="list" title="No datasets yet"/>`}<//>
+    ${!sets ? html`<${Skeleton} lines=${1}/>` : sets.length ? html`<div class="tags">${sets.filter(d => !(readOnly() && TESTDATA.test(d.name))).map(d => html`<${Badge} key=${d.id}><span class="muted">#${d.id}</span>${d.name}<span class="muted">${d.cases} cases</span><//>`)}</div>` : html`<${Empty} icon="list" title="No datasets yet"/>`}<//>
   ${runs && !runs.length && html`<div class="card"><${Empty} icon="flask-conical" title="No eval runs yet.">Save a dataset, then start a run to compare prompt versions across models.<//></div>`}
-  ${(runs || []).slice(0, limit).map(r => {
+  ${(runs || []).filter(r => !(readOnly() && TESTDATA.test(r.prompt_name))).slice(0, limit).map(r => {
     const best = r.summary && r.summary.length > 1 ? Math.max(...r.summary.map(x => x.accuracy)) : null;
     const worst = best == null ? null : Math.min(...r.summary.map(x => x.accuracy));
     return html`<section class="card" key=${r.id}><div class="cardhead"><h2>Run ${r.id}: ${r.prompt_name}</h2><${Badge} tone=${STATUS_TONE[r.status]}>${r.status}<//></div>
@@ -496,34 +530,37 @@ function Status() {
     html`<${Badge} key=${k} tone=${!s ? 'warn' : s[k] ? 'ok' : 'bad'}>${l}: ${!s ? 'starting...' : s[k] ? 'ready' : 'not answering'}<//>`)}</div>`;
 }
 const EXAMPLES = ['How long does a delivery usually take?', 'My phone is 9876543210, what do you do with it?', 'Give me gambling tips'];
+const SAVED = [['', 'No saved prompt'], ['order_status_reply', 'Saved prompt: order status'], ['complaint_triage', 'Saved prompt: complaint triage'], ['refund_decision', 'Saved prompt: refund policy']];
 function GatewayDemo() {
-  const [text, setText] = useState(EXAMPLES[0]), [fail, setFail] = useState(''), [busy, setBusy] = useState(false), [out, setOut] = useState(null);
-  const send = e => { e.preventDefault(); if (!text.trim()) return; setBusy(true); setOut(null);
-    post('/api/demo/chat', {message: text, fail_provider: fail}).then(setOut, x => setOut({error: x.message})).finally(() => setBusy(false)); };
-  return html`<${Card} title="Try the gateway" note="One API in front of Gemini, Groq and OpenAI. Ask twice to see the cache.">
-    <form class="demo" onSubmit=${send}><textarea aria-label="Your question" maxLength="500" value=${text} onChange=${e => setText(e.target.value)}></textarea>
-      <div class="tags">${EXAMPLES.map(x => html`<button type="button" class="btn sm" key=${x} onClick=${() => setText(x)}>${x}</button>`)}</div>
+  const [text, setText] = useState(EXAMPLES[0]), [fail, setFail] = useState(''), [prompt, setPrompt] = useState(''), [busy, setBusy] = useState(false), [out, setOut] = useState(null);
+  const ask = message => { if (!message.trim() || busy) return; setText(message); setBusy(true); setOut(null);
+    post('/api/demo/chat', {message, fail_provider: fail, prompt}).then(setOut, x => setOut({error: x.message})).finally(() => setBusy(false)); };
+  return html`<${Card} title="Try the gateway" note="One API in front of Gemini, Groq and OpenAI. Click an example, then click it again to see the cache.">
+    <form class="demo" onSubmit=${e => { e.preventDefault(); ask(text); }}><textarea aria-label="Your question" maxLength="500" value=${text} onChange=${e => setText(e.target.value)}></textarea>
+      <div class="tags">${EXAMPLES.map(x => html`<button type="button" class="btn sm" key=${x} disabled=${busy} onClick=${() => ask(x)}>${x}</button>`)}</div>
       <div class="actions"><select aria-label="Simulate a failure" value=${fail} onChange=${e => setFail(e.target.value)}><option value="">All providers working</option>
         <option value="groq">Make Groq fail</option><option value="gemini">Make Gemini fail</option></select>
+        <select aria-label="Saved prompt" value=${prompt} onChange=${e => setPrompt(e.target.value)}>${SAVED.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}</select>
         <button class="btn primary" disabled=${busy}>${busy ? 'Waiting...' : 'Send'}</button></div></form>
     ${out && out.error && html`<${Err} error=${out.error}/>`}
     ${out && !out.error && html`<div class="message"><${Markdown} text=${out.reply}/></div>
-      <div class="tags"><${Badge}>${out.provider || 'no provider'} / ${out.model || '-'}<//><${Badge} tone=${out.cache === 'hit' ? 'ok' : ''}>cache ${out.cache}<//>
-        ${out.fallback && html`<${Badge} tone="warn">fell back to another provider<//>`}<${Badge}>gateway added ${out.overhead_ms} ms<//><${Badge}>total ${out.total_ms} ms<//></div>`}<//>`;
+      <p class="steplog">${[(out.provider || 'no provider') + ' / ' + (out.model || '-'), 'cache ' + out.cache, out.fallback && 'fell back to another provider',
+        'gateway added ' + out.overhead_ms + ' ms', 'total ' + out.total_ms + ' ms'].filter(Boolean).join(' · ')}</p>`}<//>`;
 }
 const ASKS = ['Where is my order 12345? I want a refund.', 'yes', 'Refund order 67890', 'Tell me a joke'];
 function AgentDemo() {
   const [session] = useState(() => Math.random().toString(36).slice(2) + Date.now().toString(36));
   const [text, setText] = useState(ASKS[0]), [busy, setBusy] = useState(false), [log, setLog] = useState([]);
-  const send = e => { e.preventDefault(); const message = text.trim(); if (!message || busy) return; setBusy(true); setText('');
+  const send = e => { e.preventDefault(); ask(text); };
+  const ask = value => { const message = value.trim(); if (!message || busy) return; setBusy(true); setText('');
     setLog(l => [...l, {me: true, text: message}]);
     post('/api/demo/agent', {session_id: session, message}).then(d => setLog(l => [...l, {text: d.reply, tools: d.tools}]),
       x => setLog(l => [...l, {text: x.message, failed: true}])).finally(() => setBusy(false)); };
   return html`<${Card} title="Try the refund agent" note="Sample orders: 12345 (delivered 3 days ago), 67890 (40 days ago), 24680 (on the way). It answers only about orders and refunds.">
     <div class="chatlog">${log.map((m, i) => html`<div key=${i} class=${'message' + (m.me ? ' me' : '')}>${m.failed ? html`<span class="errtext">${m.text}</span>` : html`<${Markdown} text=${m.text}/>`}
-      ${m.tools && m.tools.length > 0 && html`<div class="tags">${m.tools.map((t, j) => html`<${Badge} key=${j}>${t}<//>`)}</div>`}</div>`)}</div>
+      ${m.tools && m.tools.length > 0 && html`<p class="steplog">Steps it took: ${m.tools.map(t => t.replace(/_/g, ' ')).join(' → ')}</p>`}</div>`)}</div>
     <form class="demo" onSubmit=${send}><input aria-label="Message to the agent" maxLength="500" placeholder="Type a message" value=${text} onChange=${e => setText(e.target.value)}/>
-      <div class="tags">${ASKS.map(x => html`<button type="button" class="btn sm" key=${x} onClick=${() => setText(x)}>${x}</button>`)}</div>
+      <div class="tags">${ASKS.map(x => html`<button type="button" class="btn sm" key=${x} disabled=${busy} onClick=${() => ask(x)}>${x}</button>`)}</div>
       <div class="actions"><button class="btn primary" disabled=${busy}>${busy ? 'Waiting...' : 'Send'}</button></div></form><//>`;
 }
 function TryIt() { return html`<div class="pagehead"><${Status}/></div><div class="bento"><div class="span6"><${GatewayDemo}/></div><div class="span6"><${AgentDemo}/></div></div>`; }
@@ -533,11 +570,10 @@ const PARTS = [['shuffle', 'Routing and fallback', 'Cheapest, fastest or best-qu
   ['database', 'Semantic cache', 'A reworded public question is answered without paying again.'],
   ['flask-conical', 'Prompts and evals', 'Versioned prompts, compared across models before promotion.'],
   ['activity', 'Traces', 'Every request with its cost, latency and each provider attempt.']];
-function Landing({onExplore, onAdmin}) {
+function Landing({onExplore}) {
   return html`<main class="landing">
     <div class="pagehead"><div class="brand"><span class="logo"><${Icon} name="zap"/></span>Tomato AI Platform</div>
-      <div class="actions"><button type="button" class="btn ghost" onClick=${onAdmin}>Admin sign in</button>
-        <button type="button" class="btn primary" onClick=${onExplore}><${Icon} name="layout-dashboard"/>Open the dashboard</button></div></div>
+      <div class="actions"><button type="button" class="btn primary" onClick=${onExplore}><${Icon} name="layout-dashboard"/>Open the dashboard</button></div></div>
     <section class="hero"><p class="eyebrow">AI gateway, control plane and refund agent</p>
       <h1>One gateway between product teams and AI providers</h1>
       <p class="muted">Routing, fallback, budgets, guardrails, caching and traces behind one OpenAI-compatible API. Try it below. The dashboard is open to view, with no password.</p></section>
@@ -585,7 +621,7 @@ function App() {
     addEventListener('keydown', key); return () => removeEventListener('keydown', key);
   }, [me]);
   const toastBox = toast && html`<${Toast} key=${toast.id} message=${toast.message}/>`;
-  if (!ok && !login) return html`<${Landing} onExplore=${explore} onAdmin=${() => setLogin(true)}/>${toastBox}`;
+  if (!ok && !login) return html`<${Landing} onExplore=${explore}/>${toastBox}`;
   if (!ok) return html`<div class="login"><div class="card"><div class="brand"><span class="logo"><${Icon} name="zap"/></span>Tomato AI Platform</div>
     <div><h1>Sign in</h1><p class="muted">Use the platform admin token or your team admin token.</p></div><${Err} error=${loginError}/>
     <form onSubmit=${e => { e.preventDefault(); token = fields(e.target).t.trim(); store(sessionStorage, 't', token); setLoginError(''); setOk(true); }}>

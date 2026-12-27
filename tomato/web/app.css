@@ -255,6 +255,19 @@ details pre { margin-top: 8px; max-height: none; }
 .demo ~ .message, .demo ~ .tags { margin-top: 10px; }
 @media (max-width: 900px) { .landing .span4, .landing .span6 { grid-column: span 12; } }
 
+.steplog { font-size: 12px; color: var(--muted-foreground); margin-top: 8px; }
+.bench { display: flex; gap: 48px; flex-wrap: wrap; }
+.bench div { display: flex; flex-direction: column; }
+.bench b { font-size: 30px; letter-spacing: -0.02em; color: var(--brand); }
+.brief { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+.briefitem { display: flex; flex-direction: column; gap: 3px; text-align: left; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); color: inherit; font: inherit; cursor: pointer; }
+.briefitem:hover:not(:disabled) { border-color: var(--brand); }
+.briefitem:disabled { cursor: default; }
+.briefitem b { font-size: 20px; letter-spacing: -0.01em; color: var(--brand); }
+.briefid { font-size: 11px; font-weight: 700; color: var(--chart-2); }
+.qa { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.qa summary { cursor: pointer; font-weight: 600; }
+.qa p { margin: 6px 0 0; color: var(--muted-foreground); }
 /* refresh: calmer type and spacing, grouped navigation, one stat strip, front page hero */
 h1 { font-size: 22px; font-weight: 650; }
 h2 { font-size: 15px; }
