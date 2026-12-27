@@ -154,7 +154,7 @@ function Brief({s, go}) {
     ['M7', 'Traces and dashboard', s.requests.toLocaleString() + ' traced', 'p50 and p95, errors and spend by team', 'Traces'],
     ['M8', 'Refund agent with tools', '5 steps', 'orders database, through the gateway, traced', 'Try it'],
     ['Eng', 'Deployed, load tested, documented, tested', '500 tests', 'passing in CI; running on Railway', null],
-    ['G1', 'Admin UI', 'try it', 'teams, keys, budgets and policies; no password for the sandbox', 'Control panel'],
+    ['G1', 'Admin UI', 'no password', 'teams, keys, budgets and policies; no password for the sandbox', 'Control panel'],
     ['G2', '50 streams, under 50 ms added at p95', '11 and 32 ms', 'load test on the warmed-up live gateway', null],
     ['G3', 'Shadow traffic and report', 'side by side', 'answers, latency and cost of a second model', 'Shadow'],
     ['Bonus', 'MCP server', '/mcp', 'the platform as tools for an AI assistant', null],
@@ -190,7 +190,7 @@ function Dashboard({go}) {
   if (!s) return error ? html`<${Err} error=${error}/>` : html`<div class="bento">${[0, 1, 2].map(i => html`<div class="card span4" key=${i}><${Skeleton} lines=${3}/></div>`)}</div>`;
   const label = WINDOWS.find(w => w[0] === hours)[1];
   const grouped = {};
-  s.spend_by_team.forEach(t => { const name = t.team === 'platform-internal' ? 'Platform (evals, shadow)' : t.team.startsWith('eval-') ? 'Test teams (eval-*)' : t.team;
+  s.spend_by_team.filter(t => shownTo(t.team)).forEach(t => { const name = t.team === 'platform-internal' ? 'Platform (evals, shadow)' : t.team.startsWith('eval-') ? 'Test teams (eval-*)' : t.team;
     grouped[name] = (grouped[name] || 0) + t.cost_inr; });
   const spend = Object.entries(grouped).map(([name, value]) => ({name, value}));
   const totalSpend = spend.reduce((t, d) => t + d.value, 0);
@@ -202,14 +202,14 @@ function Dashboard({go}) {
     <${Kpi} k=${1} label=${'Requests (' + label + ')'} value=${s.requests.toLocaleString()} icon="activity" hint=${'INR ' + n(totalSpend, 2) + ' spent'} values=${view.spark.count}/>
     <${Kpi} k=${2} label="Gateway added, typical" value=${n(s.overhead_p50_ms, 0)} unit="ms" icon="gauge" hint=${'median. With the model: p50 ' + n(s.p50_ms, 0) + ', p95 ' + n(s.p95_ms, 0) + ' ms'} values=${view.spark.over}/>
     <${Kpi} k=${3} label="Cache hit rate" value=${n(s.cache_hit_rate * 100, 1) + '%'} icon="database" hint="of cache lookups" values=${view.spark.cache}/>
-    <${Kpi} k=${4} label="Error rate" value=${n(s.error_rate * 100, 2) + '%'} icon="triangle-alert" hint=${s.errors + ' server errors, ' + s.fallbacks + ' fallbacks'} values=${view.spark.errors}/>
+    <${Kpi} k=${4} label="Error rate" value=${n(s.error_rate * 100, 2) + '%'} icon="triangle-alert" hint=${s.errors + (s.errors === 1 ? ' server error, ' : ' server errors, ') + s.fallbacks + ' fallbacks'} values=${view.spark.errors}/>
   </div>
   <div class="bento"><${Brief} s=${s} go=${go}/></div>
   <div class="bento">
     <${Card} title="The four walkthrough questions" span=${12}>
       ${QUESTIONS.map(([q, answer]) => html`<details class="qa" key=${q}><summary>${q}</summary><p>${answer}</p></details>`)}<//>
-    <${Card} title="Load test: time added by the gateway" note="26 December, live gateway, real OpenAI calls, 50 streams at once, 500 requests per run" span=${12}>
-      <div class="bench"><div><b>11.2 ms</b><span class="muted">p95, warmed-up run 1</span></div><div><b>32.1 ms</b><span class="muted">p95, warmed-up run 2</span></div><div><b>500 / 500</b><span class="muted">succeeded in run 1</span></div></div><//>
+    <${Card} title="Load test: time added by the gateway" note="26 and 27 December, live gateway, real OpenAI calls, 50 streams at once, 500 requests per run" span=${12}>
+      <div class="bench"><div><b>11.2 ms</b><span class="muted">p95, warmed-up run 1</span></div><div><b>32.1 ms</b><span class="muted">p95, warmed-up run 2</span></div><div><b>500 / 500</b><span class="muted">succeeded in each run</span></div></div><//>
     <${Card} title="Latency" note=${'Latest ' + Math.min(view.rows.length, 80) + ' requests'} span=${8}>
       ${view.rows.length > 1 ? html`<${Area} rows=${view.rows.slice(-80)}/>` : html`<${Empty} icon="activity" title="No requests yet"/>`}<//>
     <${Card} title="Who answered" note=${'Latest ' + view.rows.length + ' requests'} span=${4}>
@@ -228,6 +228,9 @@ const Meter = ({value, label}) => html`<div class=${'meter' + (value >= 90 ? ' b
 
 /* Keys of one team with revoke: used by the super admin (Teams) and the team admin (My team). */
 const readOnly = () => token === 'guest';
+// left by tests and load runs (live_*, eval-*, a random suffix): hidden from visitors, not deleted
+const TESTDATA = /^(live_|eval-)|-[0-9a-f]{6}$/;
+const shownTo = name => !(readOnly() && TESTDATA.test(name));
 function TeamKeys({id, newKey}) {
   const [keys, load, error] = useLoad('/admin/teams/' + id + '/keys');
   const [out, setOut] = useState(null), [revoking, setRevoking] = useState(null);
@@ -272,8 +275,8 @@ function Teams() {
   };
   return html`<${Err} error=${error}/>
   <${Card} title="Teams" note="Budgets, routing and keys per product team">
-    <${DataTable} rows=${teams} noun="teams" empty="No teams yet." search=${t => t.id + ' ' + t.name + ' ' + t.routing_policy + ' ' + t.blocked_topics.join(' ')} placeholder="Search teams"
-      filters=${[['Product', t => !EVAL_TEAM(t)], ['Eval test', EVAL_TEAM], ['All', () => true]]}
+    <${DataTable} rows=${teams && teams.filter(t => shownTo(t.name))} noun="teams" empty="No teams yet." search=${t => t.id + ' ' + t.name + ' ' + t.routing_policy + ' ' + t.blocked_topics.join(' ')} placeholder="Search teams"
+      filters=${readOnly() ? undefined : [['Product', t => !EVAL_TEAM(t)], ['Eval test', EVAL_TEAM], ['All', () => true]]}
       action=${!readOnly() && html`<button type="button" class="btn primary" onClick=${() => setCreating(true)}><${Icon} name="plus"/>New team</button>`}
       cols=${[['ID', t => html`<span class="muted">${t.id}</span>`, '', t => t.id], ['Name', t => html`<b class="name">${t.name}</b>`, '', t => t.name],
         ['Budget INR', t => n(t.budget_inr), 'num', t => t.budget_inr], ['Token budget', t => t.token_budget == null ? html`<span class="muted">no limit</span>` : t.token_budget.toLocaleString(), 'num', t => t.token_budget],
@@ -315,7 +318,7 @@ function Prompts() {
   };
   const text = v => v.messages.map(m => m.content).join('\n');
   const q = query.trim().toLowerCase();
-  const shown = (list || []).filter(p => !(readOnly() && TESTDATA.test(p.name))).filter(p => !q || (p.name + ' ' + p.versions.map(text).join(' ')).toLowerCase().includes(q));
+  const shown = (list || []).filter(p => shownTo(p.name)).filter(p => !q || (p.name + ' ' + p.versions.map(text).join(' ')).toLowerCase().includes(q));
   return html`<${Err} error=${error}/>
   <${Toolbar}><${Search} value=${query} onChange=${setQuery} placeholder="Search prompts"/><span class="spacer"></span>
     ${!readOnly() && html`<button type="button" class="btn primary" onClick=${() => setDraft({name: '', messages: [{role: 'system', content: ''}, {role: 'user', content: '{{question}}'}]})}><${Icon} name="plus"/>New prompt</button>`}<//>
@@ -339,7 +342,6 @@ function Prompts() {
     <div class="actions end"><button type="button" class="btn" onClick=${() => setDraft(null)}>Cancel</button><button class="btn primary">Save new version</button></div></form><//>`}`;
 }
 
-const TESTDATA = /^live_/;  // left by the live checks; hidden from visitors, not deleted
 const STATUS_TONE = {done: 'ok', failed: 'bad', running: 'warn', queued: 'warn'};
 /* The answers behind a run's scores, loaded only when asked for. */
 function Cases({id}) {
@@ -355,14 +357,16 @@ function Evals() {
   const [prompts] = useLoad('/admin/prompts');
   const [dialog, setDialog] = useState(null), [limit, setLimit] = useState(5), [opened, setOpened] = useState(null);
   const addSet = e => { e.preventDefault(); const f = fields(e.target); run(async () => api('/admin/datasets', 'POST', {name: f.name, cases: JSON.parse(f.cases)}), d => { setDialog(null); notify('Dataset ' + d.id + ' saved'); loadSets(); }); };
+  const latest = (runs || []).filter((r, i) => shownTo(r.prompt_name) && (!readOnly() || runs.findIndex(x => x.prompt_name === r.prompt_name) === i));
+  const used = (sets || []).filter(d => !readOnly() || latest.some(r => r.dataset_id === d.id));
   const start = e => { e.preventDefault(); const f = fields(e.target); run(() => api('/admin/evals', 'POST', {dataset_id: +f.dataset, prompt_name: f.prompt, versions: f.versions.split(',').map(Number), models: f.models.split(',').map(x => x.trim())}), r => { setDialog(null); notify('Run ' + r.id + ' queued'); load(); }); };
   return html`<${Err} error=${error}/>
   <${Card} title="Datasets" note="A case matches by contains, exact or json_schema (with a schema, and the expected text if given)"
     action=${!readOnly() && html`<div class="actions"><button type="button" class="btn" onClick=${() => setDialog('set')}><${Icon} name="plus"/>New dataset</button>
       <button type="button" class="btn primary" onClick=${() => setDialog('run')}><${Icon} name="zap"/>New run</button></div>`}>
-    ${!sets ? html`<${Skeleton} lines=${1}/>` : sets.length ? html`<div class="tags">${sets.filter(d => !(readOnly() && TESTDATA.test(d.name))).map(d => html`<${Badge} key=${d.id}><span class="muted">#${d.id}</span>${d.name}<span class="muted">${d.cases} cases</span><//>`)}</div>` : html`<${Empty} icon="list" title="No datasets yet"/>`}<//>
+    ${!sets ? html`<${Skeleton} lines=${1}/>` : used.length ? html`<div class="tags">${used.map(d => html`<${Badge} key=${d.id}><span class="muted">#${d.id}</span>${d.name}<span class="muted">${d.cases} cases</span><//>`)}</div>` : html`<${Empty} icon="list" title="No datasets yet"/>`}<//>
   ${runs && !runs.length && html`<div class="card"><${Empty} icon="flask-conical" title="No eval runs yet.">Save a dataset, then start a run to compare prompt versions across models.<//></div>`}
-  ${(runs || []).filter(r => !(readOnly() && TESTDATA.test(r.prompt_name))).slice(0, limit).map(r => {
+  ${latest.slice(0, limit).map(r => {
     const best = r.summary && r.summary.length > 1 ? Math.max(...r.summary.map(x => x.accuracy)) : null;
     const worst = best == null ? null : Math.min(...r.summary.map(x => x.accuracy));
     return html`<section class="card" key=${r.id}><div class="cardhead"><h2>Run ${r.id}: ${r.prompt_name}</h2><${Badge} tone=${STATUS_TONE[r.status]}>${r.status}<//></div>
@@ -373,7 +377,7 @@ function Evals() {
       : (r.status === 'queued' || r.status === 'running') && html`<${Skeleton}/>`}
     ${r.summary && html`<div class="actions"><button type="button" class="btn sm ghost" onClick=${() => setOpened(opened === r.id ? null : r.id)}>${opened === r.id ? 'Hide cases' : 'Show cases'}</button></div>`}
     ${opened === r.id && html`<${Cases} id=${r.id}/>`}</section>`; })}
-  ${runs && runs.length > limit && html`<button type="button" class="btn center" onClick=${() => setLimit(limit + 5)}>Show older runs (${runs.length - limit})</button>`}
+  ${latest.length > limit && html`<button type="button" class="btn center" onClick=${() => setLimit(limit + 5)}>Show older runs (${latest.length - limit})</button>`}
   ${dialog === 'set' && html`<${Dialog} className="wide" label="New dataset" onClose=${() => setDialog(null)}><form class="dialogbody form" onSubmit=${addSet}>
     <${DialogHead} title="New dataset" onClose=${() => setDialog(null)}/>
     <label class="field">Name<input name="name" placeholder="name" required/></label>
