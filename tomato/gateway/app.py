@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from .. import cache, config, db, errors, guardrails, logs, prompts, routing, tracing, upstream
 from ..bodylimit import BodyLimit
+from ..idle import Idle, Touch
 from ..limits import Limits
 from ..schemas import TraceEvent
 
@@ -61,6 +62,17 @@ async def warm_up(s):
         await asyncio.gather(*(s.redis.ping() for _ in range(int(config.env("REDIS_POOL_MIN", "8")))))
 
 
+async def reconnect(s):
+    """After a quiet spell the pools are empty: fill them before a burst has to."""
+    await asyncio.gather(warm_up(s), *(s.pool.fetchval("SELECT 1")
+                                       for _ in range(int(config.env("DB_POOL_MIN", "2")))))
+
+
+async def go_quiet(s):
+    for client in {s.redis, s.trace_redis}:
+        await client.connection_pool.disconnect(inuse_connections=False)
+
+
 @asynccontextmanager
 async def lifespan(app):
     s = app.state
@@ -84,7 +96,10 @@ async def lifespan(app):
     s.auth_cache, s.auth_loading = {}, {}
     await warm_up(s)
     s.metrics = {"requests": 0, "errors": 0, "cache_hits": 0, "cache_lookups": 0, "fallbacks": 0, "too_large": 0}
+    watcher = asyncio.create_task(idle.watch(lambda: go_quiet(s))) if idle.after_s else None
     yield
+    if watcher:
+        watcher.cancel()
     await s.publisher.stop()
     await s.client.aclose()
     await s.redis.aclose()
@@ -94,6 +109,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+idle = Idle(config.IDLE_SLEEP_S)
 
 
 async def body_too_large(scope):
@@ -110,6 +126,8 @@ async def body_too_large(scope):
 
 
 app.add_middleware(BodyLimit, limit=MAX_BODY_BYTES, on_reject=body_too_large)
+if idle.after_s:
+    app.add_middleware(Touch, idle=idle, on_wake=lambda: reconnect(app.state))
 errors.install(app)
 
 

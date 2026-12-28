@@ -10,6 +10,7 @@ import asyncpg
 import redis.asyncio as redis_async
 
 from .. import config, db, heartbeat, logs, tracing
+from ..idle import Idle
 
 log = logging.getLogger("tomato.trace")
 GROUP = "writers"
@@ -39,8 +40,17 @@ async def main():
     redis = redis_async.from_url(config.TRACE_REDIS_URL, decode_responses=True)
     consumer = f"trace-{os.getpid()}"
     ready = False
+    idle = Idle(config.IDLE_SLEEP_S if config.WAKE_PORT else 0)
+    if idle.after_s:
+        async def go_quiet():
+            await asyncio.sleep(2)  # let the round in progress finish
+            await redis.connection_pool.disconnect()
+
+        server = await idle.listen(config.WAKE_PORT)
+        watcher = asyncio.create_task(idle.watch(go_quiet))  # held so they are not collected
     while True:
         try:
+            await idle.wait()
             if not ready:
                 await ensure_group(redis, tracing.TRACE_STREAM, GROUP)
                 ready = True
@@ -52,6 +62,8 @@ async def main():
             if not entries:
                 await pool.fetchval("SELECT 1")  # an idle worker that cannot write is not healthy
                 await asyncio.sleep(0.1)
+            if entries:
+                idle.touch()
             for entry_id, fields in entries:
                 try:
                     await write(pool, json.loads(fields["data"]))

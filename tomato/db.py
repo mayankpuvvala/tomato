@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import secrets
@@ -15,9 +16,18 @@ async def _init(conn):
 
 
 async def connect(size=20, migrate=True, reset=None, min_size=1):
-    if migrate:
-        await run_migrations()
-    return await asyncpg.create_pool(config.DATABASE_URL, min_size=min_size, max_size=size, init=_init, reset=reset)
+    for attempt in range(1, 11):
+        try:
+            if migrate:
+                await run_migrations()
+            # An idle connection is closed after this long, so that a quiet service and its database can sleep.
+            return await asyncpg.create_pool(
+                config.DATABASE_URL, min_size=min_size, max_size=size, init=_init, reset=reset,
+                max_inactive_connection_lifetime=min(300, config.IDLE_SLEEP_S or 300))
+        except (OSError, asyncpg.CannotConnectNowError, asyncpg.ConnectionDoesNotExistError):
+            if not config.IDLE_SLEEP_S or attempt == 10:  # a sleeping database takes a moment to answer
+                raise
+            await asyncio.sleep(2)
 
 
 async def apply_migrations(conn, folder=MIGRATIONS):

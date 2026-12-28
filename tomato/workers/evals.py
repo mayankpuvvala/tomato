@@ -10,6 +10,7 @@ import httpx
 import redis.asyncio as redis_async
 
 from .. import config, db, guardrails, heartbeat, logs, tracing
+from ..idle import Idle
 from .trace import ensure_group
 
 log = logging.getLogger("tomato.evals")
@@ -153,11 +154,12 @@ async def shadow_job(pool, client, job):
         job["primary_cost_inr"], cost, similarity, error)
 
 
-async def shadow_loop(pool, client, redis):
+async def shadow_loop(pool, client, redis, idle):
     consumer = f"shadow-{os.getpid()}"
     ready = False
     while True:
         try:
+            await idle.wait()
             if not ready:
                 await ensure_group(redis, tracing.SHADOW_STREAM, "shadow")
                 ready = True
@@ -165,28 +167,36 @@ async def shadow_loop(pool, client, redis):
             if not reply:
                 await asyncio.sleep(0.3)
                 continue
-            for entry_id, fields in reply[0][1]:
-                await shadow_job(pool, client, json.loads(fields["data"]))
-                await redis.xack(tracing.SHADOW_STREAM, "shadow", entry_id)
+            with idle.working():
+                for entry_id, fields in reply[0][1]:
+                    await shadow_job(pool, client, json.loads(fields["data"]))
+                    await redis.xack(tracing.SHADOW_STREAM, "shadow", entry_id)
+            idle.touch()
         except Exception as exc:
             log.warning("shadow loop retrying: %s", type(exc).__name__)
             ready = False
             await asyncio.sleep(1)
 
 
-async def eval_loop(pool, client):
+async def eval_loop(pool, client, idle):
     while True:
         try:
-            if not await next_run(pool, client):
+            await idle.wait()
+            with idle.working():
+                ran = await next_run(pool, client)
+            if ran:
+                idle.touch()
+            else:
                 await asyncio.sleep(1)
         except Exception as exc:
             log.warning("eval loop retrying: %s", type(exc).__name__)
             await asyncio.sleep(2)
 
 
-async def pulse(pool, redis):
+async def pulse(pool, redis, idle):
     """Separate from the loops: one eval run can take many minutes and the worker is still healthy."""
     while True:
+        await idle.wait()
         try:
             await asyncio.wait_for(asyncio.gather(pool.fetchval("SELECT 1"), redis.ping()), 5)
             heartbeat.beat("evals")
@@ -202,8 +212,17 @@ async def main():
         raise SystemExit("INTERNAL_API_KEY must be set")
     pool = await db.connect(size=5)
     redis = redis_async.from_url(config.TRACE_REDIS_URL, decode_responses=True)
+    idle = Idle(config.IDLE_SLEEP_S if config.WAKE_PORT else 0)
+    if idle.after_s:
+        async def go_quiet():
+            await asyncio.sleep(2)  # let the round in progress finish
+            await redis.connection_pool.disconnect()
+
+        server = await idle.listen(config.WAKE_PORT)
+        watcher = asyncio.create_task(idle.watch(go_quiet))  # held so they are not collected
     async with httpx.AsyncClient() as client:
-        await asyncio.gather(eval_loop(pool, client), shadow_loop(pool, client, redis), pulse(pool, redis))
+        await asyncio.gather(eval_loop(pool, client, idle), shadow_loop(pool, client, redis, idle),
+                             pulse(pool, redis, idle))
 
 
 if __name__ == "__main__":

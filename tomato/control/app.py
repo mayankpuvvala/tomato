@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..bodylimit import BodyLimit
+from ..idle import Idle, Touch, poke
 from .. import config, db, errors, guardrails, logs, mcp_server, queries, routing
 from . import public
 
@@ -24,13 +25,23 @@ async def lifespan(app):
     app.state.pool = await db.connect(size=10)
     mcp_server.set_pool(app.state.pool)
     app.state.demo_key, app.state.demo_lock = None, asyncio.Lock()
+    async def go_quiet():  # asleep, it could not undo a visitor's settings later
+        if getattr(app.state, "demo_changed", None):
+            await public._reset(app)
+
+    watcher = asyncio.create_task(idle.watch(go_quiet)) if idle.after_s else None
     async with mcp_server.mcp.session_manager.run():
         yield
+    if watcher:
+        watcher.cancel()
     await app.state.pool.close()
 
 
 app = FastAPI(title="Tomato AI Control Plane", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(BodyLimit)
+idle = Idle(config.IDLE_SLEEP_S)
+if idle.after_s:
+    app.add_middleware(Touch, idle=idle)
 logs.setup("control")
 logs.request_logger(app)
 errors.install(app)
@@ -429,6 +440,8 @@ async def ui():
 
 @app.middleware("http")
 async def guard_mcp(request: Request, call_next):
+    if config.WAKE_URLS and request.url.path.startswith(("/api/", "/admin/")):  # someone is here: wake the workers
+        poke(config.WAKE_URLS)
     if request.url.path.startswith("/mcp") and not _is_super(_token(request)):
         return errors.response(401, "super admin only")
     # Serve "/mcp" itself: the mount would redirect to "/mcp/", over http behind a TLS proxy, and clients then

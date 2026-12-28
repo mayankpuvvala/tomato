@@ -51,6 +51,13 @@ client = OpenAI(base_url="http://localhost:8000/v1", api_key="<team key>")
 client.chat.completions.create(model="auto", messages=[{"role": "user", "content": "Explain the refund policy"}])
 ```
 
+### Serverless hosting
+
+A sleeping host only saves money if a quiet service sends nothing. With `IDLE_SLEEP_S` set, the services close their
+Redis and database connections when idle and the workers stop polling (`tomato/idle.py`). Opening the site wakes
+everything: workers listen on `WAKE_PORT`, and the control plane calls the addresses in `WAKE_URLS`. Events sent while
+a worker sleeps wait in Redis. The first requests after a quiet spell are slower; unset `IDLE_SLEEP_S` to stay warm.
+
 ## Performance and tests
 
 | 50 concurrent streams, 500 requests | Gateway overhead p95 |

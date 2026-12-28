@@ -621,7 +621,7 @@ function Panel({go}) {
   const set = patch => setForm(f => ({...f, ...patch}));
   const savePolicy = e => { e.preventDefault(); send('policy', {routing_policy: form.routing_policy, blocked_topics: form.topics.split(',').map(x => x.trim()).filter(Boolean),
     budget_inr: +form.budget_inr, rpm: +form.rpm, cache_enabled: form.cache_enabled}, 'Saved. It applies within 3 seconds.'); };
-  return html`<p class="muted">No password needed. These are the real controls, on a sandbox team (${state.team}) with a spending ceiling. Change something, then check it in Try it. Settings reset after 15 minutes.</p>
+  return html`<p class="muted">No password needed. These are the real controls, on a sandbox team (${state.team}) with a spending ceiling. Change something, then check it in Try it. Settings reset after at most 15 minutes, sooner if the page is left idle.</p>
   <div class="bento">
     <${Card} title="Team policy" note="Routing, limits, blocked topics and cache" span=${6}>
       <form class="form" onSubmit=${savePolicy}>
